@@ -98,10 +98,6 @@ A good connection shows about 150 messages per second (`msg/s`). If it stays far
 
 The motors get the battery voltage directly through the DRV8833 drivers. [Texas Instruments](https://ti.com/document-viewer/DRV8833/datasheet) recommends at most **10.8 V** for this chip, with an absolute maximum of **11.8 V**. Three full lithium-ion cells in series give **12.6 V**, so check your voltage before you charge them fully.
 
-## Known issue
-
-In V9, the steering may stop slightly off centre when you let go of the stick while the loader stands still.
-
 ## Credits
 
 The loader, its PCB and the original code are by [ProfBoots](https://github.com/ProfBoots). This fork is not an official ProfBoots project. The original repository has no licence file, so this fork doesn't add one.
