@@ -1,20 +1,50 @@
 /*
-  RC Wheel Loader V6
+  RC Wheel Loader V8
   Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
   For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
 
-  CONTROLS (PS4 / PS5)
-    Left stick up/down      Drive (smooth start and stop)
-    Right stick left/right  Steer
-    L1 / L2                 Arm      (L1: soft start, L2: the further you pull, the faster)
-    R1 / R2                 Bucket   (R1: soft start, R2: the further you pull, the faster)
-    Cross / Triangle        Attachment motor while held
-    Circle / Square x3      Attachment motor stays on; press either once to stop
-    D-pad up / down x3      Quick coupler pins
-    D-pad left / right      Steering trim, 1 degree per press (saved)
-    Options                 Slow mode on/off (1 rumble = on, 2 = off)
-    L3                      Steering mode: follow the stick / hold position
-    R3                      Lights: on, turn signals, hazards, off (+ aux light)
+  CONTROLLER BUTTONS (PS4, the PS5 controller is the same)
+    L = left, R = right. 1 = upper button, 2 = lower trigger, 3 = the stick pressed in.
+
+    Front, left side
+      Left stick up/down        Drive forward/backward (smooth start and stop)
+      L3                        Press the LEFT STICK straight down until it clicks.
+                                Steering mode: follow the stick / hold position
+      D-pad (4 arrows)          Left/right: steering trim, 1 degree per press (saved)
+                                Up/down, 3 quick presses: quick coupler pins
+    Front, right side
+      Right stick left/right    Steer
+      R3                        Press the RIGHT STICK straight down until it clicks.
+                                Lights: on, turn signals, hazards, off. Each time they go
+                                off, the aux light changes too.
+      Cross    (bottom button)  Attachment motor while held, direction 1
+      Triangle (top button)     Attachment motor while held, direction 2
+      Circle   (right button)   3 quick presses: attachment stays on, direction 1
+      Square   (left button)    3 quick presses: attachment stays on, direction 2
+                                Circle or Square once: stop it
+    Back edge, index fingers
+      L1 (left, upper button)   Arm one way, soft start
+      L2 (left, lower trigger)  Arm the other way, the further you pull, the faster
+      R1 (right, upper button)  Bucket one way, soft start
+      R2 (right, lower trigger) Bucket the other way, the further you pull, the faster
+    Middle
+      Options (right of the touchpad)  Slow mode on (1 rumble) / off (2 rumbles)
+      PS (between the sticks)          Controller on; hold 10 s: controller off
+      Share (left of the touchpad)     Only for pairing: hold Share + PS until the light
+                                       flashes quickly
+
+  STEERING MODES (L3)
+    Follow the stick   The wheels go back to the centre when you let go of the right stick.
+    Hold position      The wheels stay where you left them. The further you push the stick,
+                       the faster they turn.
+    The turn signals (R3) blink in both modes while the wheels are turned more than
+    TURN_SIGNAL_DEGREES.
+
+  SAFETY: THE MOTORS STOP BY THEMSELVES
+    - when the controller is off or silent for SIGNAL_TIMEOUT_MS
+    - when fewer than MIN_MESSAGES_PER_SECOND arrive, because old commands could come late.
+      Let go of the sticks and buttons once before it drives again.
+    - when the program freezes. The ESP32 then also restarts after a few seconds.
 
   BOOT BUTTON ON THE ESP32
     While driving:   short press   Stop driving and switch WiFi on
@@ -69,6 +99,7 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <esp_bt.h>
+#include <esp_task_wdt.h>
 
 #include "BleLog.h"
 
@@ -78,7 +109,7 @@
 
 // ---------- Settings you may want to change ----------
 
-const char *SKETCH_NAME = "Wheel Loader V6";  // shown in the log
+const char *SKETCH_NAME = "Wheel Loader V8";  // shown in the log
 const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial number are added
 const char *UPDATE_PASSWORD = "change-me";  // asked for when uploading over WiFi
 const unsigned long WIFI_MODE_MINUTES = 30;           // then back to driving
@@ -92,8 +123,19 @@ const unsigned long LIFT_SOFT_START_MS = 700;
 const int LIFT_MIN_POWER = 90;  // lowest power (0-255) that still moves the arm and bucket
 
 // The motors stop when nothing is received for this long. PS4/PS5 controllers send all the
-// time. Raise it if you use a controller that only sends when something changes.
+// time. A controller that only sends when something changes doesn't work with these limits.
 const unsigned long SIGNAL_TIMEOUT_MS = 250;
+
+// A PS4 controller sends about 150 messages per second. With far fewer, commands arrive late.
+const int MIN_MESSAGES_PER_SECOND = 50;
+const unsigned long LINK_CHECK_MS = 500;
+
+const unsigned long FREEZE_STOP_MS = 500;  // motors off when the program hangs for this long
+const int FREEZE_RESTART_SECONDS = 5;
+
+const int TURN_SIGNAL_DEGREES = 10;      // steering angle where the turn signals start
+const int TURN_SIGNAL_OFF_DEGREES = 6;   // and where they stop again
+const int STEERING_DEADZONE = 40;        // of 512, for the hold position mode
 
 // ---------- Pins ----------
 
@@ -130,10 +172,20 @@ Servo attachmentServo;
 Preferences settings;
 WiFiManager wifiManager;
 Ticker wifiLights;
+Ticker freezeCheck;
 
 ControllerPtr controller = nullptr;
 unsigned long lastInputTime = 0;
 bool signalLost = true;
+
+bool linkWeak = true;        // until enough messages have arrived
+bool waitForNeutral = true;  // after a weak connection, let go of everything once
+int linkMessages = 0;
+unsigned long linkCheckStart = 0;
+
+volatile unsigned long lastLoopTime = 0;
+volatile bool wasFrozen = false;
+bool freezeProtection = false;
 
 enum WifiState { WIFI_CONNECTING, WIFI_SETUP_PAGE, WIFI_READY, WIFI_UPLOADING };
 String loaderName;
@@ -150,6 +202,7 @@ unsigned long lastDriveUpdate = 0;
 bool slowMode = false;
 
 int steeringOffset = 0;  // degrees from centre, without trim
+float heldSteering = 0;   // the same, for the hold position mode
 int steeringTrim = 0;
 int savedTrim = 0;
 unsigned long trimChangedTime = 0;
@@ -170,6 +223,8 @@ unsigned long couplerTime = 0;
 
 int lightMode = 0;  // 0 off, 1 on, 2 turn signals, 3 hazards
 bool auxLight = false;
+bool signalLeft = false;
+bool signalRight = false;
 
 // Counts quick presses of one button
 struct TapCounter {
@@ -342,12 +397,16 @@ void processThrottle(int axisY) {
 }
 
 void processSteering(int axisRX) {
+  unsigned long now = millis();
   if (!holdSteering) {
     steeringOffset = axisRX / 12;
-  } else if (millis() - lastSteeringStep >= 20) {
-    steeringOffset = constrain(steeringOffset + axisRX / 160, -45, 55);
-    lastSteeringStep = millis();
+    heldSteering = steeringOffset;
+  } else if (abs(axisRX) > STEERING_DEADZONE) {
+    unsigned long elapsed = min(now - lastSteeringStep, 50UL);
+    heldSteering = constrain(heldSteering + axisRX * (float)elapsed / 3200, -45.0f, 55.0f);
+    steeringOffset = lroundf(heldSteering);
   }
+  lastSteeringStep = now;
   writeSteering();
 }
 
@@ -469,8 +528,11 @@ void updateLights() {
   bool blink = (millis() / 300) % 2;
   bool left = lightMode != 0;
   bool right = lightMode != 0;
-  if (lightMode == 2 && steeringOffset <= -20) left = blink;
-  if (lightMode == 2 && steeringOffset >= 20) right = blink;
+  // Starts and stops at different angles, so it doesn't flicker at the limit
+  signalLeft = steeringOffset <= -(signalLeft ? TURN_SIGNAL_OFF_DEGREES : TURN_SIGNAL_DEGREES);
+  signalRight = steeringOffset >= (signalRight ? TURN_SIGNAL_OFF_DEGREES : TURN_SIGNAL_DEGREES);
+  if (lightMode == 2 && signalLeft) left = blink;
+  if (lightMode == 2 && signalRight) right = blink;
   if (lightMode == 3) left = right = blink;
   digitalWrite(LT1, left);
   digitalWrite(LT2, right);
@@ -517,7 +579,10 @@ void updateBootButton() {
     BP32.forgetBluetoothKeys();
     delay(1000);
     // Holding BOOT during a restart could start the ESP32 in its USB upload mode
-    while (digitalRead(bootButtonPin) == LOW) delay(10);
+    while (digitalRead(bootButtonPin) == LOW) {
+      esp_task_wdt_reset();
+      delay(10);
+    }
     ESP.restart();
   }
 }
@@ -539,9 +604,9 @@ void updateStatusLog() {
     logEvent("No controller, memory %u", ESP.getFreeHeap());
     return;
   }
-  logEvent("drive %d/%d steer %d arm %d bucket %d gap %lu ms, %lu msg/s battery %d%% memory %u",
+  logEvent("drive %d/%d steer %d arm %d bucket %d gap %lu ms, %lu msg/s memory %u",
            (int)driveSpeed, driveTarget, steeringOffset + steeringTrim, armLift.direction, bucketLift.direction,
-           longestGap, perSecond, controller->battery() * 100 / 255, ESP.getFreeHeap());
+           longestGap, perSecond, ESP.getFreeHeap());
   longestGap = 0;
 }
 
@@ -688,6 +753,57 @@ void loopWifiMode() {
   delay(2);
 }
 
+// ---------- Protection ----------
+
+bool controlsReleased(ControllerPtr ctl) {
+  if (abs(ctl->axisY()) > 31 || ctl->brake() > 40 || ctl->throttle() > 40) return false;
+  return !ctl->l1() && !ctl->l2() && !ctl->r1() && !ctl->r2() && !ctl->a() && !ctl->y();
+}
+
+// Counts the messages in every LINK_CHECK_MS. Too few: motors off until the link is good again.
+void updateLinkCheck() {
+  if (!controller) {
+    linkWeak = waitForNeutral = true;
+    linkMessages = 0;
+    linkCheckStart = millis();
+    return;
+  }
+  unsigned long elapsed = millis() - linkCheckStart;
+  if (elapsed < LINK_CHECK_MS) return;
+  int perSecond = linkMessages * 1000 / elapsed;
+  linkMessages = 0;
+  linkCheckStart = millis();
+
+  bool weak = perSecond < MIN_MESSAGES_PER_SECOND;
+  if (weak == linkWeak) return;
+  linkWeak = weak;
+  if (weak) {
+    waitForNeutral = true;
+    stopAllMotors();
+    logEvent("Weak connection, motors stopped (%d msg/s)", perSecond);
+  } else {
+    logEvent("Connection good (%d msg/s)%s", perSecond, controlsReleased(controller) ? "" : ", let go of the sticks and buttons first");
+  }
+}
+
+// Called by a timer that keeps running when loop() hangs. The motors would keep their last
+// speed otherwise.
+void stopIfFrozen() {
+  unsigned long last = lastLoopTime;  // read first, loop() can change it at any moment
+  if (millis() - last < FREEZE_STOP_MS) return;
+  wasFrozen = true;
+  for (const Motor *motor : motors) setMotor(*motor, 0);
+}
+
+// Called from loop(), because the restart watches the task that calls it
+void startFreezeProtection() {
+  freezeProtection = true;
+  lastLoopTime = millis();
+  freezeCheck.attach_ms(50, stopIfFrozen);
+  esp_task_wdt_init(FREEZE_RESTART_SECONDS, true);
+  esp_task_wdt_add(nullptr);
+}
+
 // ---------- Setup and loop ----------
 
 void setup() {
@@ -733,13 +849,24 @@ void loop() {
     return;
   }
 
+  if (!freezeProtection) startFreezeProtection();
+  lastLoopTime = millis();
+  esp_task_wdt_reset();
+  if (wasFrozen) {
+    wasFrozen = false;
+    stopAllMotors();
+    logEvent("The program was frozen, motors stopped");
+  }
+
   BP32.update();
   if (controller && controller->isConnected() && controller->hasData() && controller->isGamepad()) {
     longestGap = max(longestGap, millis() - lastInputTime);
     lastInputTime = millis();
     messageCount++;
+    linkMessages++;
     signalLost = false;
-    processGamepad(controller);
+    if (!linkWeak && controlsReleased(controller)) waitForNeutral = false;
+    if (!waitForNeutral) processGamepad(controller);
   }
 
   if (!signalLost && (!controller || millis() - lastInputTime > SIGNAL_TIMEOUT_MS)) {
@@ -748,6 +875,7 @@ void loop() {
     stopAllMotors();
   }
 
+  updateLinkCheck();
   updateDrive();
   updateLights();
   updateCoupler();
