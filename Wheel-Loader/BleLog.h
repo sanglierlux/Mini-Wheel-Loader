@@ -34,9 +34,8 @@ static uint8_t bleLogAdvertisement[] = {
   17, BLUETOOTH_DATA_TYPE_COMPLETE_LIST_OF_128_BIT_SERVICE_CLASS_UUIDS,
   0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0, 0x93, 0xF3, 0xA3, 0xB5, 0x01, 0x00, 0x40, 0x6E
 };
-static uint8_t bleLogScanResponse[] = {
-  12, BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME, 'W', 'h', 'e', 'e', 'l', 'L', 'o', 'a', 'd', 'e', 'r'
-};
+static String bleLogName;
+static uint8_t bleLogScanResponse[31];
 
 static void bleLogCollect() {
   char line[BLE_LOG_LINE];
@@ -85,13 +84,19 @@ static void bleLogEvent(uint8_t type, uint16_t, uint8_t *packet, uint16_t) {
   }
 }
 
+// Phones also ask for the name after connecting
+static uint16_t bleLogRead(hci_con_handle_t, uint16_t attribute, uint16_t offset, uint8_t *buffer, uint16_t size) {
+  if (attribute != ATT_CHARACTERISTIC_GAP_DEVICE_NAME_01_VALUE_HANDLE) return 0;
+  return att_read_callback_handle_blob((const uint8_t *)bleLogName.c_str(), bleLogName.length(), offset, buffer, size);
+}
+
 static void bleLogStartInBluetoothTask(void *) {
   bd_addr_t noAddress = { 0 };
-  att_server_init(bleLogProfile, nullptr, nullptr);
+  att_server_init(bleLogProfile, bleLogRead, nullptr);
   nordic_spp_service_server_init(&bleLogEvent);
   gap_advertisements_set_params(800, 800, 0, 0, noAddress, 7, 0);  // every 500 ms
   gap_advertisements_set_data(sizeof(bleLogAdvertisement), bleLogAdvertisement);
-  gap_scan_response_set_data(sizeof(bleLogScanResponse), bleLogScanResponse);
+  gap_scan_response_set_data(2 + bleLogName.length(), bleLogScanResponse);
   gap_advertisements_enable(1);
 
   btstack_run_loop_set_timer_handler(&bleLogTimer, &bleLogTick);
@@ -99,8 +104,12 @@ static void bleLogStartInBluetoothTask(void *) {
   btstack_run_loop_add_timer(&bleLogTimer);
 }
 
-// Call after BP32.setup()
-void startBleLog() {
+// Call after BP32.setup(). The name can have up to 29 characters.
+void startBleLog(const String &name) {
+  bleLogName = name;
+  bleLogScanResponse[0] = name.length() + 1;
+  bleLogScanResponse[1] = BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME;
+  memcpy(&bleLogScanResponse[2], name.c_str(), name.length());
   bleLogStartRequest.callback = &bleLogStartInBluetoothTask;
   btstack_run_loop_execute_on_main_thread(&bleLogStartRequest);
 }

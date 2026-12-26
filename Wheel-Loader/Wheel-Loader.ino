@@ -1,5 +1,5 @@
 /*
-  RC Wheel Loader V4
+  RC Wheel Loader V5
   Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
   For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
 
@@ -22,31 +22,37 @@
     In WiFi mode:    short press   Switch WiFi off and go back to driving
                      hold 5 s      Open the WiFi setup page, for example for another network
 
+  NAME
+    The loader has one name for the network port, the WiFi setup network and Bluetooth:
+    "wheel-loader-" and the last 4 digits of the ESP32's own serial number (MAC address), for
+    example wheel-loader-1a2b. So two boards never look the same. The log shows it at start.
+
   WIFI MODE
     WiFi and the controller share one radio, and WiFi makes the controller lag. So WiFi is
     off while you drive, and the controls are off while WiFi is on. The loader joins the
-    saved network. If it can't, it opens a network without a password (SETUP_WIFI_NAME):
+    saved network. If it can't, it opens a network without a password:
     join it with a phone and the setup page opens. It goes back to driving with a press of
     BOOT, after an upload, or after WIFI_MODE_MINUTES.
 
-    Lights on LT1 and LT2      Meaning
-    Both blink fast            Connecting to WiFi
-    Left and right in turn     Setup page is open
-    Both blink slowly          Connected, ready for an upload
-    Both on                    Uploading
-    (The blue LED on the ESP32 can't be used, its pin drives a motor.)
+    ESP32's own LED    Lights LT1 and LT2       Meaning
+    Blinks fast        Both blink fast          Connecting to WiFi
+    Two short flashes  Left and right in turn   Setup page is open
+    Blinks slowly      Both blink slowly        Connected, ready for an upload
+    On                 Both on                  Uploading
+
+    The LED shares GPIO 2 with a drive motor, so while driving it follows that motor.
 
   WIRELESS UPLOAD
-    Press BOOT and wait for the slow blinking. Choose the "wheel-loader" network port in the
+    Press BOOT and wait for the slow blinking. Choose the "wheel-loader-..." network port in the
     Arduino IDE and enter UPDATE_PASSWORD.
 
   LIVE LOG OVER BLUETOOTH
-    Works while you drive. Connect to "WheelLoader" with a Bluetooth LE terminal that knows
+    Works while you drive. Connect to "wheel-loader-..." with a Bluetooth LE terminal that knows
     the Nordic UART service: Bluefruit Connect (iPhone, Android) or NeutralNUS Terminal (PC).
     It first shows what happened before, then everything live. The same text goes to the USB
     Serial Monitor at 115200. There is no Bluetooth log in WiFi mode.
     "gap" is the longest wait between two controller messages. Over SIGNAL_TIMEOUT_MS the
-    motors stop.
+    motors stop. "msg/s" is how many messages arrive per second.
 
   ARDUINO IDE SETTINGS
     Board:             esp32_bluepad32 > ESP32 Dev Module (version 4.1.0)
@@ -62,6 +68,7 @@
 #include <Ticker.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
+#include <esp_bt.h>
 
 #include "BleLog.h"
 
@@ -71,8 +78,7 @@
 
 // ---------- Settings you may want to change ----------
 
-const char *LOADER_NAME = "wheel-loader";
-const char *SETUP_WIFI_NAME = "WheelLoader-Setup";
+const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial number are added
 const char *UPDATE_PASSWORD = "change-me";  // asked for when uploading over WiFi
 const unsigned long WIFI_MODE_MINUTES = 30;           // then back to driving
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 30000;  // then the setup page opens
@@ -129,6 +135,8 @@ unsigned long lastInputTime = 0;
 bool signalLost = true;
 
 enum WifiState { WIFI_CONNECTING, WIFI_SETUP_PAGE, WIFI_READY, WIFI_UPLOADING };
+String loaderName;
+
 bool wifiMode = false;  // chosen at start, the controls are off while it is true
 volatile WifiState wifiState = WIFI_CONNECTING;
 unsigned long wifiModeStart = 0;
@@ -184,6 +192,7 @@ unsigned long bootPressStart = 0;
 bool bootReleased = false;  // a press only counts once the button has been up
 unsigned long lastStatusTime = 0;
 unsigned long longestGap = 0;  // between controller messages, since the last status line
+unsigned long messageCount = 0;
 
 // ---------- Log ----------
 
@@ -210,6 +219,13 @@ const char *resetReason() {
     case ESP_RST_WDT: return "WATCHDOG, the program hung";
     default: return "other";
   }
+}
+
+String makeName() {
+  uint64_t mac = ESP.getEfuseMac();  // the first byte of the address is the lowest one
+  char ending[6];
+  snprintf(ending, sizeof(ending), "-%02x%02x", (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
+  return String(LOADER_NAME) + ending;
 }
 
 // ---------- Motors ----------
@@ -319,6 +335,7 @@ void onDisconnectedController(ControllerPtr ctl) {
 void processThrottle(int axisY) {
   int power = constrain(axisY / 2, -255, 255);
   if (abs(power) <= 15) power = 0;
+  if ((power == 0) != (driveTarget == 0)) logEvent("Drive stick %s", power == 0 ? "back to neutral" : power < 0 ? "forward" : "backward");
   if (slowMode) power = power * SLOW_MODE_PERCENT / 100;
   driveTarget = power;
 }
@@ -514,35 +531,47 @@ bool isMoving() {
 void updateStatusLog() {
   unsigned long interval = !controller ? 60000 : isMoving() ? 2000 : 10000;
   if (millis() - lastStatusTime < interval) return;
+  unsigned long perSecond = messageCount * 1000 / (millis() - lastStatusTime);
   lastStatusTime = millis();
+  messageCount = 0;
   if (!controller) {
     logEvent("No controller, memory %u", ESP.getFreeHeap());
     return;
   }
-  logEvent("drive %d/%d steer %d arm %d bucket %d gap %lu ms battery %d%% memory %u",
+  logEvent("drive %d/%d steer %d arm %d bucket %d gap %lu ms, %lu msg/s battery %d%% memory %u",
            (int)driveSpeed, driveTarget, steeringOffset + steeringTrim, armLift.direction, bucketLift.direction,
-           longestGap, controller->battery() * 100 / 255, ESP.getFreeHeap());
+           longestGap, perSecond, controller->battery() * 100 / 255, ESP.getFreeHeap());
   longestGap = 0;
 }
 
 // ---------- WiFi mode ----------
+
+// The ESP32's own LED is on GPIO 2, which is also one of the two inputs for drive motor A.
+// Both inputs get the same level here: equal inputs only brake the motor, they can't turn it.
+void setOnboardLed(bool on) {
+  digitalWrite(driveA.pin0, on);
+  digitalWrite(driveA.pin1, on);
+}
 
 // Called by a timer, so the lights keep blinking while the WiFi code is busy
 void updateWifiLights() {
   unsigned long now = millis();
   bool left = true;
   bool right = true;
+  bool led = true;
   switch (wifiState) {
-    case WIFI_CONNECTING: left = right = (now / 100) % 2; break;
+    case WIFI_CONNECTING: led = left = right = (now / 100) % 2; break;
     case WIFI_SETUP_PAGE:
       left = (now / 500) % 2;
       right = !left;
+      led = now % 1500 < 150 || (now % 1500 >= 300 && now % 1500 < 450);
       break;
-    case WIFI_READY: left = right = (now / 1000) % 2; break;
+    case WIFI_READY: led = left = right = (now / 1000) % 2; break;
     case WIFI_UPLOADING: break;
   }
   digitalWrite(LT1, left);
   digitalWrite(LT2, right);
+  setOnboardLed(led);
 }
 
 void connectWifi() {
@@ -553,12 +582,12 @@ void connectWifi() {
 }
 
 void openSetupPage() {
-  logEvent("WiFi setup, join the network %s", SETUP_WIFI_NAME);
+  logEvent("WiFi setup, join the network %s", loaderName.c_str());
   ArduinoOTA.end();
   WiFi.disconnect();
   wifiState = WIFI_SETUP_PAGE;
   wifiModeStart = millis();
-  wifiManager.startConfigPortal(SETUP_WIFI_NAME);
+  wifiManager.startConfigPortal(loaderName.c_str());
 }
 
 void wifiReady() {
@@ -576,7 +605,7 @@ void leaveWifiMode(const char *reason) {
 }
 
 void setupUploads() {
-  ArduinoOTA.setHostname(LOADER_NAME);
+  ArduinoOTA.setHostname(loaderName.c_str());
   ArduinoOTA.setPassword(UPDATE_PASSWORD);
   ArduinoOTA.setTimeout(UPLOAD_TIMEOUT_MS);
   ArduinoOTA.onStart([]() {
@@ -591,7 +620,7 @@ void setupUploads() {
 }
 
 void setupPortal() {
-  wifiManager.setHostname(LOADER_NAME);
+  wifiManager.setHostname(loaderName.c_str());
   wifiManager.setTitle("Wheel Loader");
   wifiManager.setConnectTimeout(WIFI_CONNECT_TIMEOUT_MS / 1000);
   wifiManager.setConfigPortalBlocking(false);
@@ -613,7 +642,7 @@ void startWifiMode() {
   logEvent("WiFi mode, controls off");
   wifiLights.attach_ms(50, updateWifiLights);
   BP32.enableNewBluetoothConnections(false);
-  WiFi.setHostname(LOADER_NAME);
+  WiFi.setHostname(loaderName.c_str());
   WiFi.mode(WIFI_STA);
   setupUploads();
   setupPortal();
@@ -668,6 +697,7 @@ void setup() {
   pinMode(bootButtonPin, INPUT_PULLUP);
   Serial.begin(115200);
 
+  loaderName = makeName();
   settings.begin("loader", false);
   wifiMode = settings.getBool("wifi", false);
   if (wifiMode) {
@@ -677,7 +707,8 @@ void setup() {
   }
 
   bleLogQueue = xQueueCreate(40, BLE_LOG_LINE);
-  logEvent("Wheel Loader V4, built %s %s, start reason: %s", __DATE__, __TIME__, resetReason());
+  logEvent("Wheel Loader V5, built %s %s, start reason: %s", __DATE__, __TIME__, resetReason());
+  logEvent("Name for WiFi and Bluetooth: %s", loaderName.c_str());
 
   steeringTrim = savedTrim = settings.getInt("trim", 0);
   setupMotorPwm();
@@ -685,7 +716,9 @@ void setup() {
   BP32.setup(&onConnectedController, &onDisconnectedController);
   BP32.enableVirtualDevice(false);
   BP32.enableNewBluetoothConnections(true);
-  startBleLog();
+  // Strongest Bluetooth signal. A controller that doesn't hear the answers repeats its messages.
+  if (esp_bredr_tx_power_set(ESP_PWR_LVL_P9, ESP_PWR_LVL_P9) != ESP_OK) logEvent("Bluetooth power not changed");
+  startBleLog(loaderName);
 
   steeringServo.attach(steeringServoPin);
   writeSteering();
@@ -703,6 +736,7 @@ void loop() {
   if (controller && controller->isConnected() && controller->hasData() && controller->isGamepad()) {
     longestGap = max(longestGap, millis() - lastInputTime);
     lastInputTime = millis();
+    messageCount++;
     signalLost = false;
     processGamepad(controller);
   }
