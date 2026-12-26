@@ -1,5 +1,5 @@
 /*
-  RC Wheel Loader V5
+  RC Wheel Loader V6
   Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
   For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
 
@@ -34,16 +34,16 @@
     join it with a phone and the setup page opens. It goes back to driving with a press of
     BOOT, after an upload, or after WIFI_MODE_MINUTES.
 
-    ESP32's own LED    Lights LT1 and LT2       Meaning
-    Blinks fast        Both blink fast          Connecting to WiFi
-    Two short flashes  Left and right in turn   Setup page is open
-    Blinks slowly      Both blink slowly        Connected, ready for an upload
-    On                 Both on                  Uploading
+    ESP32's own LED               Lights LT1 and LT2       Meaning
+    Even blinking                 Same as the LED          Connecting to WiFi
+    Two short flashes, pause      Left and right in turn   Setup page is open (access point)
+    One short flash every 2 s     Same as the LED          Connected, ready for an upload
+    Very fast flicker             Same as the LED          Uploading
 
     The LED shares GPIO 2 with a drive motor, so while driving it follows that motor.
 
   WIRELESS UPLOAD
-    Press BOOT and wait for the slow blinking. Choose the "wheel-loader-..." network port in the
+    Press BOOT and wait for one short flash every 2 seconds. Choose the "wheel-loader-..." network port in the
     Arduino IDE and enter UPDATE_PASSWORD.
 
   LIVE LOG OVER BLUETOOTH
@@ -78,6 +78,7 @@
 
 // ---------- Settings you may want to change ----------
 
+const char *SKETCH_NAME = "Wheel Loader V6";  // shown in the log
 const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial number are added
 const char *UPDATE_PASSWORD = "change-me";  // asked for when uploading over WiFi
 const unsigned long WIFI_MODE_MINUTES = 30;           // then back to driving
@@ -556,18 +557,18 @@ void setOnboardLed(bool on) {
 // Called by a timer, so the lights keep blinking while the WiFi code is busy
 void updateWifiLights() {
   unsigned long now = millis();
-  bool left = true;
-  bool right = true;
-  bool led = true;
+  bool led = false;
   switch (wifiState) {
-    case WIFI_CONNECTING: led = left = right = (now / 100) % 2; break;
-    case WIFI_SETUP_PAGE:
-      left = (now / 500) % 2;
-      right = !left;
-      led = now % 1500 < 150 || (now % 1500 >= 300 && now % 1500 < 450);
-      break;
-    case WIFI_READY: led = left = right = (now / 1000) % 2; break;
-    case WIFI_UPLOADING: break;
+    case WIFI_CONNECTING: led = (now / 250) % 2; break;
+    case WIFI_SETUP_PAGE: led = now % 1500 < 150 || (now % 1500 >= 300 && now % 1500 < 450); break;
+    case WIFI_READY: led = now % 2000 < 150; break;
+    case WIFI_UPLOADING: led = (now / 60) % 2; break;
+  }
+  bool left = led;
+  bool right = led;
+  if (wifiState == WIFI_SETUP_PAGE) {
+    left = (now / 500) % 2;
+    right = !left;
   }
   digitalWrite(LT1, left);
   digitalWrite(LT2, right);
@@ -639,8 +640,8 @@ void setupPortal() {
 }
 
 void startWifiMode() {
-  logEvent("WiFi mode, controls off");
-  wifiLights.attach_ms(50, updateWifiLights);
+  logEvent("%s, WiFi mode, controls off", SKETCH_NAME);
+  wifiLights.attach_ms(20, updateWifiLights);
   BP32.enableNewBluetoothConnections(false);
   WiFi.setHostname(loaderName.c_str());
   WiFi.mode(WIFI_STA);
@@ -707,7 +708,7 @@ void setup() {
   }
 
   bleLogQueue = xQueueCreate(40, BLE_LOG_LINE);
-  logEvent("Wheel Loader V5, built %s %s, start reason: %s", __DATE__, __TIME__, resetReason());
+  logEvent("%s, built %s %s, start reason: %s", SKETCH_NAME, __DATE__, __TIME__, resetReason());
   logEvent("Name for WiFi and Bluetooth: %s", loaderName.c_str());
 
   steeringTrim = savedTrim = settings.getInt("trim", 0);
