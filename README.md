@@ -1,0 +1,109 @@
+# RC Wheel Loader: improved firmware
+
+This is a fork of [ProfBoots/Mini-Wheel-Loader](https://github.com/ProfBoots/Mini-Wheel-Loader), the ESP32 code for the 3D printed RC Mini Wheel Loader by ProfBoots. It drives the same loader with the same PS4 or PS5 controller, and adds smoother driving, safety stops, wireless uploads and a live log over Bluetooth.
+
+The original files are still here and unchanged:
+
+| File | What it is |
+|---|---|
+| `Mini-Loader.ino` | Original ProfBoots sketch |
+| `use_if_PCB_ordered_before_3_6_2026.ino` | Original ProfBoots sketch for older boards |
+| `Wheel-Loader/` | Improved sketch, currently V9 |
+
+> **Board version:** the improved sketch is for the PCB ordered after March 6, 2026, which uses pin 19 for the bucket. On an older board, change the `19` in the `bucket` line to `5`.
+
+## What is improved
+
+**Driving**
+- Smooth acceleration and braking, and a slow mode.
+- The arm and bucket start softly. With L2 and R2, the further you pull, the faster they move.
+- The steering turns smoothly and stops just before its mechanical end stops, so the servo doesn't push against them and overload the 5 V supply.
+- Steering trim is saved, and the controller stays paired after a restart.
+- Turn signals start at 10 degrees of steering, in both steering modes.
+
+**Safety: the motors stop by themselves**
+- when the controller is switched off or silent for 250 ms
+- when the connection is too weak (fewer than 50 messages per second). Let go of the sticks and buttons once before it drives again.
+- when the program freezes. The ESP32 then also restarts after a few seconds.
+
+**Updates and troubleshooting**
+- Upload new code over WiFi, with a setup page to choose your network.
+- Live log over Bluetooth while you drive.
+- Each board has its own name, such as `wheel-loader-1a2b`, for WiFi and Bluetooth.
+
+## Versions
+
+Every version is one commit. Click a version to see its files.
+
+| Version | Main changes |
+|---|---|
+| [V4](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/30cd06c/Wheel-Loader) | New sketch: smooth driving, saved trim, safety stop, WiFi upload, Bluetooth log |
+| [V5](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/ca96c9d/Wheel-Loader) | Own name for each board, ESP32 LED shows the WiFi state, stronger Bluetooth signal |
+| [V6](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/249f0e6/Wheel-Loader) | Clearer LED patterns |
+| [V8](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/7acd4cc/Wheel-Loader) | Weak-connection and freeze protection, earlier turn signals, button guide in the code |
+| [V9](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/ee52956/Wheel-Loader) | Steering end stops, softer and finer steering |
+
+The missing numbers were test versions. One of them kept WiFi on while driving. WiFi and the controller share one radio, and that made the controls lag, so WiFi is now off while you drive.
+
+## Controls
+
+| Control | Action |
+|---|---|
+| Left stick up/down | Drive |
+| Right stick left/right | Steer |
+| L1 / L2 | Arm |
+| R1 / R2 | Bucket |
+| Cross / Triangle | Attachment motor while held |
+| Circle / Square, 3 quick presses | Attachment motor stays on. Press either once to stop. |
+| D-pad left/right | Steering trim, saved |
+| D-pad up/down, 3 quick presses | Quick coupler pins |
+| L3 (press the left stick) | Steering mode: follow the stick, or hold position |
+| R3 (press the right stick) | Lights: on, turn signals, hazards, off |
+| Options | Slow mode on or off |
+
+To pair a controller, hold Share and PS until its light flashes quickly.
+
+## Installation
+
+1. In the Arduino IDE, install the board package **esp32_bluepad32**, version **4.1.0**. The [Bluepad32 documentation](https://bluepad32.readthedocs.io/) explains how.
+2. Install the libraries **ESP32Servo** by Kevin Harrington (tested with 6.0.0) and **WiFiManager** by tzapu (tested with 2.0.17).
+3. Open `Wheel-Loader/Wheel-Loader.ino`. Keep the three files of that folder together.
+4. Select **esp32_bluepad32 > ESP32 Dev Module** and the partition scheme **Minimal SPIFFS (1.9MB APP with OTA)**.
+5. **Change `UPDATE_PASSWORD`** from `change-me` to your own password.
+6. Set the steering stops for your loader, as described below.
+7. Upload the first time over USB, with the wheels off the ground.
+
+### Set your steering stops
+
+`STEERING_STOP_LEFT` and `STEERING_STOP_RIGHT` were measured on one loader, and yours will differ a little. They are servo angles from the middle, as `steer` in the log shows them.
+
+Start with small values, such as -15 and 15. Raise them a few degrees at a time until the steering almost reaches its mechanical stop on each side. If the servo hums at full lock, go back a little.
+
+For softer steering, lower `STEERING_SPEED`.
+
+## Upload over WiFi
+
+1. Press **BOOT** on the ESP32. The controls switch off and WiFi switches on.
+2. The first time, join the open network `wheel-loader-xxxx` with a phone and choose your WiFi on the setup page.
+3. When the LED gives one short flash every 2 seconds, choose the `wheel-loader-xxxx` network port in the Arduino IDE and upload.
+4. The loader restarts and is ready to drive. Press BOOT again to leave WiFi mode without an upload.
+
+## Live log over Bluetooth
+
+Connect to `wheel-loader-xxxx` with a Bluetooth LE terminal that supports the Nordic UART service, for example Bluefruit Connect on a phone or NeutralNUS Terminal on a PC. The same log goes to USB at 115200 baud.
+
+A good connection shows about 150 messages per second (`msg/s`). If it stays far below that, try another ESP32. One of our two test boards had a poor radio, and the controls lagged on it.
+
+## Check your battery voltage
+
+The motors get the battery voltage directly through the DRV8833 drivers. [Texas Instruments](https://ti.com/document-viewer/DRV8833/datasheet) recommends at most **10.8 V** for this chip, with an absolute maximum of **11.8 V**. Three full lithium-ion cells in series give **12.6 V**, so check your voltage before you charge them fully.
+
+## Known issue
+
+In V9, the steering may stop slightly off centre when you let go of the stick while the loader stands still.
+
+## Credits
+
+The loader, its PCB and the original code are by [ProfBoots](https://github.com/ProfBoots). This fork is not an official ProfBoots project. The original repository has no licence file, so this fork doesn't add one.
+
+It uses [Bluepad32](https://github.com/ricardoquesada/bluepad32) by Ricardo Quesada, [ESP32Servo](https://github.com/madhephaestus/ESP32Servo) by Kevin Harrington, and [WiFiManager](https://github.com/tzapu/WiFiManager) by tzapu. The improved version was written with the help of Claude, an AI assistant by Anthropic.
