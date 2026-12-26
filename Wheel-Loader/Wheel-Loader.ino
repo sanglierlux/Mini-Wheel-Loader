@@ -1,5 +1,5 @@
 /*
-  RC Wheel Loader V8
+  RC Wheel Loader V9
   Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
   For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
 
@@ -37,6 +37,9 @@
     Follow the stick   The wheels go back to the centre when you let go of the right stick.
     Hold position      The wheels stay where you left them. The further you push the stick,
                        the faster they turn.
+    In both modes the wheels turn smoothly (STEERING_SPEED, STEERING_SMOOTH_MS) and never go
+    against the mechanical end stops (STEERING_STOP_LEFT, STEERING_STOP_RIGHT). Pushing against
+    a stop would make the servo draw a lot of current from the 5 V supply.
     The turn signals (R3) blink in both modes while the wheels are turned more than
     TURN_SIGNAL_DEGREES.
 
@@ -109,7 +112,7 @@
 
 // ---------- Settings you may want to change ----------
 
-const char *SKETCH_NAME = "Wheel Loader V8";  // shown in the log
+const char *SKETCH_NAME = "Wheel Loader V9";  // shown in the log
 const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial number are added
 const char *UPDATE_PASSWORD = "change-me";  // asked for when uploading over WiFi
 const unsigned long WIFI_MODE_MINUTES = 30;           // then back to driving
@@ -136,6 +139,14 @@ const int FREEZE_RESTART_SECONDS = 5;
 const int TURN_SIGNAL_DEGREES = 10;      // steering angle where the turn signals start
 const int TURN_SIGNAL_OFF_DEGREES = 6;   // and where they stop again
 const int STEERING_DEADZONE = 40;        // of 512, for the hold position mode
+
+// Where the steering hits its mechanical end stops, as "steer" in the log shows it (trim
+// included). The wheels stop STEERING_STOP_MARGIN degrees earlier, whatever the trim is.
+const int STEERING_STOP_LEFT = -30;
+const int STEERING_STOP_RIGHT = 23;
+const int STEERING_STOP_MARGIN = 2;
+const float STEERING_SPEED = 60;       // highest speed in degrees per second. Lower = softer
+const float STEERING_SMOOTH_MS = 120;  // how gently it slows down at the end. Higher = softer
 
 // ---------- Pins ----------
 
@@ -165,9 +176,16 @@ const Motor *const motors[] = { &driveA, &driveB, &arm, &bucket, &attachment };
 const int PWM_FREQUENCY = 1000;
 const int PWM_BITS = 8;
 
+// ESP32Servo moves a servo in steps of almost 2 degrees. The steering has its own PWM channel
+// with 16 bits instead, for steps too small to see. Same pulse lengths as ESP32Servo.
+const int STEERING_CHANNEL = 14;
+const int SERVO_FREQUENCY = 50;
+const int SERVO_BITS = 16;
+const float SERVO_PULSE_0 = 544;     // microseconds at 0 degrees
+const float SERVO_PULSE_180 = 2400;  // and at 180 degrees
+
 // ---------- State ----------
 
-Servo steeringServo;
 Servo attachmentServo;
 Preferences settings;
 WiFiManager wifiManager;
@@ -201,13 +219,16 @@ int driveTarget = 0;   // -255..255, what the stick asks for
 unsigned long lastDriveUpdate = 0;
 bool slowMode = false;
 
-int steeringOffset = 0;  // degrees from centre, without trim
-float heldSteering = 0;   // the same, for the hold position mode
+// Degrees from centre, without trim
+float steeringTarget = 0;    // what the stick asks for
+float steeringPosition = 0;  // what the servo gets now
+int steeringOffset = 0;      // the same in whole degrees
 int steeringTrim = 0;
 int savedTrim = 0;
 unsigned long trimChangedTime = 0;
 bool holdSteering = false;
 unsigned long lastSteeringStep = 0;
+unsigned long lastSteeringUpdate = 0;
 
 struct Lift {
   int direction;  // 1, -1 or 0
@@ -351,8 +372,28 @@ void moveCoupler(int position) {
   couplerActive = true;
 }
 
+// How far the wheels can turn from the trimmed centre without touching an end stop
+float steeringLimitLeft() {
+  return STEERING_STOP_LEFT + STEERING_STOP_MARGIN - steeringTrim;
+}
+
+float steeringLimitRight() {
+  return STEERING_STOP_RIGHT - STEERING_STOP_MARGIN - steeringTrim;
+}
+
 void writeSteering() {
-  steeringServo.write(constrain(90 + steeringOffset + steeringTrim, 45, 145));
+  steeringPosition = constrain(steeringPosition, steeringLimitLeft(), steeringLimitRight());
+  steeringOffset = lroundf(steeringPosition);
+  float angle = 90 + steeringPosition + steeringTrim;
+  float pulse = SERVO_PULSE_0 + angle * (SERVO_PULSE_180 - SERVO_PULSE_0) / 180;
+  ledcWrite(STEERING_CHANNEL, lroundf(pulse * SERVO_FREQUENCY * (1 << SERVO_BITS) / 1000000));
+}
+
+void setupSteering() {
+  ledcSetup(STEERING_CHANNEL, SERVO_FREQUENCY, SERVO_BITS);
+  writeSteering();  // before the pin is connected, so the first pulse is already right
+  ledcAttachPin(steeringServoPin, STEERING_CHANNEL);
+  lastSteeringUpdate = millis();
 }
 
 void restartInWifiMode() {
@@ -396,18 +437,18 @@ void processThrottle(int axisY) {
   driveTarget = power;
 }
 
+// Only sets the target, updateSteering() moves the servo
 void processSteering(int axisRX) {
   unsigned long now = millis();
   if (!holdSteering) {
-    steeringOffset = axisRX / 12;
-    heldSteering = steeringOffset;
+    // Full stick is exactly the end of the range on each side
+    steeringTarget = roundf(axisRX / 512.0f * (axisRX < 0 ? -steeringLimitLeft() : steeringLimitRight()));
   } else if (abs(axisRX) > STEERING_DEADZONE) {
     unsigned long elapsed = min(now - lastSteeringStep, 50UL);
-    heldSteering = constrain(heldSteering + axisRX * (float)elapsed / 3200, -45.0f, 55.0f);
-    steeringOffset = lroundf(heldSteering);
+    steeringTarget += axisRX / 512.0f * STEERING_SPEED * elapsed / 1000;
   }
+  steeringTarget = constrain(steeringTarget, steeringLimitLeft(), steeringLimitRight());
   lastSteeringStep = now;
-  writeSteering();
 }
 
 // bumper: soft start to full speed. trigger: speed follows how far it is pulled.
@@ -522,6 +563,24 @@ void updateDrive() {
   }
   setMotor(driveA, (int)driveSpeed);
   setMotor(driveB, (int)driveSpeed);
+}
+
+// Moves the servo to the target: never faster than STEERING_SPEED, and slower near the end
+void updateSteering() {
+  unsigned long now = millis();
+  unsigned long elapsed = min(now - lastSteeringUpdate, 50UL);
+  if (elapsed == 0) return;
+  lastSteeringUpdate = now;
+
+  float distance = steeringTarget - steeringPosition;
+  if (distance == 0) return;
+  if (fabsf(distance) < 0.05f) {
+    steeringPosition = steeringTarget;
+  } else {
+    float maxStep = STEERING_SPEED * elapsed / 1000;
+    steeringPosition += constrain(distance * min(elapsed / STEERING_SMOOTH_MS, 1.0f), -maxStep, maxStep);
+  }
+  writeSteering();
 }
 
 void updateLights() {
@@ -837,8 +896,7 @@ void setup() {
   if (esp_bredr_tx_power_set(ESP_PWR_LVL_P9, ESP_PWR_LVL_P9) != ESP_OK) logEvent("Bluetooth power not changed");
   startBleLog(loaderName);
 
-  steeringServo.attach(steeringServoPin);
-  writeSteering();
+  setupSteering();
   moveCoupler(10);
   lastDriveUpdate = millis();
 }
@@ -877,6 +935,7 @@ void loop() {
 
   updateLinkCheck();
   updateDrive();
+  updateSteering();
   updateLights();
   updateCoupler();
   updateTrimStorage();
