@@ -1,5 +1,5 @@
 /*
-  RC Wheel Loader V9
+  RC Wheel Loader V10
   Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
   For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
 
@@ -84,6 +84,7 @@
     the Nordic UART service: Bluefruit Connect (iPhone, Android) or NeutralNUS Terminal (PC).
     It first shows what happened before, then everything live. The same text goes to the USB
     Serial Monitor at 115200. There is no Bluetooth log in WiFi mode.
+    "steer" is the steering angle with the trim, "stick" the right stick (near 0 when released).
     "gap" is the longest wait between two controller messages. Over SIGNAL_TIMEOUT_MS the
     motors stop. "msg/s" is how many messages arrive per second.
 
@@ -112,9 +113,15 @@
 
 // ---------- Settings you may want to change ----------
 
-const char *SKETCH_NAME = "Wheel Loader V9";  // shown in the log
+const char *SKETCH_NAME = "Wheel Loader V10";  // shown in the log
 const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial number are added
-const char *UPDATE_PASSWORD = "change-me";  // asked for when uploading over WiFi
+// Asked for when uploading over WiFi. Your own password goes in Secrets.h, which git ignores:
+//   const char *UPDATE_PASSWORD = "your password";
+#if __has_include("Secrets.h")
+#include "Secrets.h"
+#else
+const char *UPDATE_PASSWORD = "change-me";
+#endif
 const unsigned long WIFI_MODE_MINUTES = 30;           // then back to driving
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 30000;  // then the setup page opens
 const int UPLOAD_TIMEOUT_MS = 10000;                  // longest pause in an upload
@@ -138,7 +145,10 @@ const int FREEZE_RESTART_SECONDS = 5;
 
 const int TURN_SIGNAL_DEGREES = 10;      // steering angle where the turn signals start
 const int TURN_SIGNAL_OFF_DEGREES = 6;   // and where they stop again
-const int STEERING_DEADZONE = 40;        // of 512, for the hold position mode
+
+// A released stick rarely rests at exactly 0. Below this (of 512) the steering counts it as
+// released, so the wheels get exactly the centre.
+const int STEERING_DEADZONE = 40;
 
 // Where the steering hits its mechanical end stops, as "steer" in the log shows it (trim
 // included). The wheels stop STEERING_STOP_MARGIN degrees earlier, whatever the trim is.
@@ -147,6 +157,7 @@ const int STEERING_STOP_RIGHT = 23;
 const int STEERING_STOP_MARGIN = 2;
 const float STEERING_SPEED = 60;       // highest speed in degrees per second. Lower = softer
 const float STEERING_SMOOTH_MS = 120;  // how gently it slows down at the end. Higher = softer
+const float STEERING_MIN_SPEED = 25;   // not slower than this, so it doesn't creep and stick
 
 // ---------- Pins ----------
 
@@ -223,6 +234,7 @@ bool slowMode = false;
 float steeringTarget = 0;    // what the stick asks for
 float steeringPosition = 0;  // what the servo gets now
 int steeringOffset = 0;      // the same in whole degrees
+int steeringStick = 0;       // the right stick, -512..511, for the log
 int steeringTrim = 0;
 int savedTrim = 0;
 unsigned long trimChangedTime = 0;
@@ -440,9 +452,11 @@ void processThrottle(int axisY) {
 // Only sets the target, updateSteering() moves the servo
 void processSteering(int axisRX) {
   unsigned long now = millis();
+  steeringStick = axisRX;
   if (!holdSteering) {
-    // Full stick is exactly the end of the range on each side
-    steeringTarget = roundf(axisRX / 512.0f * (axisRX < 0 ? -steeringLimitLeft() : steeringLimitRight()));
+    // From the edge of the deadzone to full stick is the whole range on each side
+    float stick = max(abs(axisRX) - STEERING_DEADZONE, 0) / (512.0f - STEERING_DEADZONE);
+    steeringTarget = roundf(stick * (axisRX < 0 ? steeringLimitLeft() : steeringLimitRight()));
   } else if (abs(axisRX) > STEERING_DEADZONE) {
     unsigned long elapsed = min(now - lastSteeringStep, 50UL);
     steeringTarget += axisRX / 512.0f * STEERING_SPEED * elapsed / 1000;
@@ -574,12 +588,9 @@ void updateSteering() {
 
   float distance = steeringTarget - steeringPosition;
   if (distance == 0) return;
-  if (fabsf(distance) < 0.05f) {
-    steeringPosition = steeringTarget;
-  } else {
-    float maxStep = STEERING_SPEED * elapsed / 1000;
-    steeringPosition += constrain(distance * min(elapsed / STEERING_SMOOTH_MS, 1.0f), -maxStep, maxStep);
-  }
+  float speed = min(max(fabsf(distance) * 1000 / STEERING_SMOOTH_MS, STEERING_MIN_SPEED), STEERING_SPEED);
+  float step = min(speed * elapsed / 1000, fabsf(distance));
+  steeringPosition += distance > 0 ? step : -step;
   writeSteering();
 }
 
@@ -663,8 +674,8 @@ void updateStatusLog() {
     logEvent("No controller, memory %u", ESP.getFreeHeap());
     return;
   }
-  logEvent("drive %d/%d steer %d arm %d bucket %d gap %lu ms, %lu msg/s memory %u",
-           (int)driveSpeed, driveTarget, steeringOffset + steeringTrim, armLift.direction, bucketLift.direction,
+  logEvent("drive %d/%d steer %d stick %d arm %d bucket %d gap %lu ms, %lu msg/s memory %u",
+           (int)driveSpeed, driveTarget, steeringOffset + steeringTrim, steeringStick, armLift.direction, bucketLift.direction,
            longestGap, perSecond, ESP.getFreeHeap());
   longestGap = 0;
 }
