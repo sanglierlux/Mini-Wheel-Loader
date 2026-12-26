@@ -1,0 +1,723 @@
+/*
+  RC Wheel Loader V4
+  Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
+  For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
+
+  CONTROLS (PS4 / PS5)
+    Left stick up/down      Drive (smooth start and stop)
+    Right stick left/right  Steer
+    L1 / L2                 Arm      (L1: soft start, L2: the further you pull, the faster)
+    R1 / R2                 Bucket   (R1: soft start, R2: the further you pull, the faster)
+    Cross / Triangle        Attachment motor while held
+    Circle / Square x3      Attachment motor stays on; press either once to stop
+    D-pad up / down x3      Quick coupler pins
+    D-pad left / right      Steering trim, 1 degree per press (saved)
+    Options                 Slow mode on/off (1 rumble = on, 2 = off)
+    L3                      Steering mode: follow the stick / hold position
+    R3                      Lights: on, turn signals, hazards, off (+ aux light)
+
+  BOOT BUTTON ON THE ESP32
+    While driving:   short press   Stop driving and switch WiFi on
+                     hold 5 s      Forget all paired controllers
+    In WiFi mode:    short press   Switch WiFi off and go back to driving
+                     hold 5 s      Open the WiFi setup page, for example for another network
+
+  WIFI MODE
+    WiFi and the controller share one radio, and WiFi makes the controller lag. So WiFi is
+    off while you drive, and the controls are off while WiFi is on. The loader joins the
+    saved network. If it can't, it opens a network without a password (SETUP_WIFI_NAME):
+    join it with a phone and the setup page opens. It goes back to driving with a press of
+    BOOT, after an upload, or after WIFI_MODE_MINUTES.
+
+    Lights on LT1 and LT2      Meaning
+    Both blink fast            Connecting to WiFi
+    Left and right in turn     Setup page is open
+    Both blink slowly          Connected, ready for an upload
+    Both on                    Uploading
+    (The blue LED on the ESP32 can't be used, its pin drives a motor.)
+
+  WIRELESS UPLOAD
+    Press BOOT and wait for the slow blinking. Choose the "wheel-loader" network port in the
+    Arduino IDE and enter UPDATE_PASSWORD.
+
+  LIVE LOG OVER BLUETOOTH
+    Works while you drive. Connect to "WheelLoader" with a Bluetooth LE terminal that knows
+    the Nordic UART service: Bluefruit Connect (iPhone, Android) or NeutralNUS Terminal (PC).
+    It first shows what happened before, then everything live. The same text goes to the USB
+    Serial Monitor at 115200. There is no Bluetooth log in WiFi mode.
+    "gap" is the longest wait between two controller messages. Over SIGNAL_TIMEOUT_MS the
+    motors stop.
+
+  ARDUINO IDE SETTINGS
+    Board:             esp32_bluepad32 > ESP32 Dev Module (version 4.1.0)
+    Partition Scheme:  Minimal SPIFFS (1.9MB APP with OTA)
+    Libraries:         ESP32Servo by Kevin Harrington, WiFiManager 2.0.17 by tzapu
+*/
+
+#include <Arduino.h>
+#include <ArduinoOTA.h>
+#include <Bluepad32.h>
+#include <ESP32Servo.h>
+#include <Preferences.h>
+#include <Ticker.h>
+#include <WiFi.h>
+#include <WiFiManager.h>
+
+#include "BleLog.h"
+
+#if ESP_ARDUINO_VERSION_MAJOR != 2
+#error "Select the board under esp32_bluepad32 (version 4.1.0), not the plain esp32 package."
+#endif
+
+// ---------- Settings you may want to change ----------
+
+const char *LOADER_NAME = "wheel-loader";
+const char *SETUP_WIFI_NAME = "WheelLoader-Setup";
+const char *UPDATE_PASSWORD = "change-me";  // asked for when uploading over WiFi
+const unsigned long WIFI_MODE_MINUTES = 30;           // then back to driving
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 30000;  // then the setup page opens
+const int UPLOAD_TIMEOUT_MS = 10000;                  // longest pause in an upload
+
+const int SLOW_MODE_PERCENT = 45;
+const unsigned long DRIVE_ACCEL_MS = 600;  // stop to full speed
+const unsigned long DRIVE_BRAKE_MS = 250;  // full speed to stop
+const unsigned long LIFT_SOFT_START_MS = 700;
+const int LIFT_MIN_POWER = 90;  // lowest power (0-255) that still moves the arm and bucket
+
+// The motors stop when nothing is received for this long. PS4/PS5 controllers send all the
+// time. Raise it if you use a controller that only sends when something changes.
+const unsigned long SIGNAL_TIMEOUT_MS = 250;
+
+// ---------- Pins ----------
+
+#define LT1 15
+#define LT2 27
+#define LT3 14
+#define steeringServoPin 23
+#define attachmentServoPin 22
+#define spareMotor0 32  // RPR terminal, not used yet
+#define spareMotor1 33
+#define bootButtonPin 0
+
+// Each motor uses two PWM channels. ESP32Servo takes channels 0 and 1, and 8 and 9 share
+// its timer number, so those four are left alone.
+struct Motor {
+  uint8_t pin0, pin1;
+  uint8_t channel0, channel1;
+};
+
+const Motor driveA = { 4, 2, 2, 3 };
+const Motor driveB = { 12, 13, 4, 5 };
+const Motor arm = { 17, 16, 6, 7 };
+const Motor bucket = { 18, 19, 10, 11 };
+const Motor attachment = { 26, 25, 12, 13 };
+const Motor *const motors[] = { &driveA, &driveB, &arm, &bucket, &attachment };
+
+const int PWM_FREQUENCY = 1000;
+const int PWM_BITS = 8;
+
+// ---------- State ----------
+
+Servo steeringServo;
+Servo attachmentServo;
+Preferences settings;
+WiFiManager wifiManager;
+Ticker wifiLights;
+
+ControllerPtr controller = nullptr;
+unsigned long lastInputTime = 0;
+bool signalLost = true;
+
+enum WifiState { WIFI_CONNECTING, WIFI_SETUP_PAGE, WIFI_READY, WIFI_UPLOADING };
+bool wifiMode = false;  // chosen at start, the controls are off while it is true
+volatile WifiState wifiState = WIFI_CONNECTING;
+unsigned long wifiModeStart = 0;
+unsigned long wifiConnectStart = 0;
+bool wifiWasConnected = false;
+
+float driveSpeed = 0;  // -255..255, what the motors get now
+int driveTarget = 0;   // -255..255, what the stick asks for
+unsigned long lastDriveUpdate = 0;
+bool slowMode = false;
+
+int steeringOffset = 0;  // degrees from centre, without trim
+int steeringTrim = 0;
+int savedTrim = 0;
+unsigned long trimChangedTime = 0;
+bool holdSteering = false;
+unsigned long lastSteeringStep = 0;
+
+struct Lift {
+  int direction;  // 1, -1 or 0
+  unsigned long startTime;
+};
+Lift armLift = { 0, 0 };
+Lift bucketLift = { 0, 0 };
+
+bool attachmentLatched = false;
+
+bool couplerActive = false;
+unsigned long couplerTime = 0;
+
+int lightMode = 0;  // 0 off, 1 on, 2 turn signals, 3 hazards
+bool auxLight = false;
+
+// Counts quick presses of one button
+struct TapCounter {
+  int count;
+  unsigned long firstPress;
+};
+TapCounter circleTaps = { 0, 0 };
+TapCounter squareTaps = { 0, 0 };
+TapCounter couplerUpTaps = { 0, 0 };
+TapCounter couplerDownTaps = { 0, 0 };
+
+// Buttons as they were in the previous report, to detect new presses
+struct Buttons {
+  bool circle, square, l3, r3, options, attachment;
+  uint8_t dpad;
+};
+Buttons previous = {};
+
+enum BootPress { BOOT_NONE, BOOT_SHORT, BOOT_LONG };
+unsigned long bootPressStart = 0;
+bool bootReleased = false;  // a press only counts once the button has been up
+unsigned long lastStatusTime = 0;
+unsigned long longestGap = 0;  // between controller messages, since the last status line
+
+// ---------- Log ----------
+
+// To USB and Bluetooth. Never waits.
+void logEvent(const char *format, ...) {
+  char line[BLE_LOG_LINE];
+  int start = snprintf(line, sizeof(line), "[%.1f] ", millis() / 1000.0);
+  va_list arguments;
+  va_start(arguments, format);
+  vsnprintf(line + start, sizeof(line) - start, format, arguments);
+  va_end(arguments);
+  Serial.println(line);
+  sendToBleLog(line);
+}
+
+const char *resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_SW: return "restart by the sketch";
+    case ESP_RST_BROWNOUT: return "BROWNOUT, the supply voltage dropped";
+    case ESP_RST_PANIC: return "CRASH";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "WATCHDOG, the program hung";
+    default: return "other";
+  }
+}
+
+// ---------- Motors ----------
+
+void setMotor(const Motor &motor, int power) {
+  power = constrain(power, -255, 255);
+  ledcWrite(motor.channel0, power > 0 ? power : 0);
+  ledcWrite(motor.channel1, power < 0 ? -power : 0);
+}
+
+void setupMotorPins() {
+  for (const Motor *motor : motors) {
+    pinMode(motor->pin0, OUTPUT);
+    pinMode(motor->pin1, OUTPUT);
+    digitalWrite(motor->pin0, LOW);
+    digitalWrite(motor->pin1, LOW);
+  }
+  pinMode(spareMotor0, OUTPUT);
+  pinMode(spareMotor1, OUTPUT);
+  digitalWrite(spareMotor0, LOW);
+  digitalWrite(spareMotor1, LOW);
+}
+
+void setupMotorPwm() {
+  for (const Motor *motor : motors) {
+    ledcSetup(motor->channel0, PWM_FREQUENCY, PWM_BITS);
+    ledcSetup(motor->channel1, PWM_FREQUENCY, PWM_BITS);
+    ledcAttachPin(motor->pin0, motor->channel0);
+    ledcAttachPin(motor->pin1, motor->channel1);
+  }
+}
+
+void stopAllMotors() {
+  driveTarget = 0;
+  driveSpeed = 0;
+  armLift.direction = 0;
+  bucketLift.direction = 0;
+  attachmentLatched = false;
+  previous.attachment = false;
+  for (const Motor *motor : motors) setMotor(*motor, 0);
+}
+
+// ---------- Small helpers ----------
+
+// Returns true on the third press within windowMs
+bool tripleTap(TapCounter &taps, unsigned long windowMs) {
+  unsigned long now = millis();
+  if (taps.count == 0 || now - taps.firstPress > windowMs) {
+    taps.count = 0;
+    taps.firstPress = now;
+  }
+  taps.count++;
+  if (taps.count < 3) return false;
+  taps.count = 0;
+  return true;
+}
+
+void rumble(uint16_t startDelayMs = 0) {
+  if (controller) controller->playDualRumble(startDelayMs, 150, 0x80, 0x80);
+}
+
+void moveCoupler(int position) {
+  attachmentServo.attach(attachmentServoPin);
+  attachmentServo.write(position);
+  logEvent("Quick coupler to %d", position);
+  couplerTime = millis();
+  couplerActive = true;
+}
+
+void writeSteering() {
+  steeringServo.write(constrain(90 + steeringOffset + steeringTrim, 45, 145));
+}
+
+void restartInWifiMode() {
+  stopAllMotors();
+  logEvent("WiFi mode, controls off. This log stops here");
+  settings.putBool("wifi", true);
+  delay(300);  // lets the Bluetooth log go out
+  if (controller) controller->disconnect();
+  delay(200);
+  ESP.restart();
+}
+
+// ---------- Controller ----------
+
+void onConnectedController(ControllerPtr ctl) {
+  if (controller != nullptr) {
+    logEvent("A controller is already connected, ignoring the second one");
+    ctl->disconnect();
+    return;
+  }
+  logEvent("Controller connected: %s", ctl->getModelName().c_str());
+  controller = ctl;
+  BP32.enableNewBluetoothConnections(false);  // searching takes radio time
+  previous = {};
+  lastInputTime = millis();
+}
+
+void onDisconnectedController(ControllerPtr ctl) {
+  if (controller != ctl) return;
+  logEvent("Controller disconnected");
+  controller = nullptr;
+  stopAllMotors();
+  BP32.enableNewBluetoothConnections(true);
+}
+
+void processThrottle(int axisY) {
+  int power = constrain(axisY / 2, -255, 255);
+  if (abs(power) <= 15) power = 0;
+  if (slowMode) power = power * SLOW_MODE_PERCENT / 100;
+  driveTarget = power;
+}
+
+void processSteering(int axisRX) {
+  if (!holdSteering) {
+    steeringOffset = axisRX / 12;
+  } else if (millis() - lastSteeringStep >= 20) {
+    steeringOffset = constrain(steeringOffset + axisRX / 160, -45, 55);
+    lastSteeringStep = millis();
+  }
+  writeSteering();
+}
+
+// bumper: soft start to full speed. trigger: speed follows how far it is pulled.
+void processLift(const Motor &motor, Lift &lift, bool bumper, bool triggerPressed, int trigger) {
+  int direction = bumper ? 1 : (triggerPressed || trigger > 40) ? -1 : 0;
+  if (direction != lift.direction) {
+    lift.direction = direction;
+    lift.startTime = millis();
+  }
+  if (direction == 0) {
+    setMotor(motor, 0);
+    return;
+  }
+  int power;
+  if (direction < 0 && trigger > 0) {
+    power = map(constrain(trigger, 40, 1000), 40, 1000, LIFT_MIN_POWER, 255);
+  } else {
+    // Bumper, or a controller whose triggers are plain buttons
+    unsigned long held = min(millis() - lift.startTime, LIFT_SOFT_START_MS);
+    power = map(held, 0, LIFT_SOFT_START_MS, LIFT_MIN_POWER, 255);
+  }
+  setMotor(motor, direction * power);
+}
+
+void processAttachment(bool cross, bool triangle, bool circlePressed, bool squarePressed) {
+  if (attachmentLatched) {
+    if (circlePressed || squarePressed) {
+      attachmentLatched = false;
+      circleTaps.count = 0;
+      squareTaps.count = 0;
+      setMotor(attachment, 0);
+      logEvent("Attachment off");
+    }
+    return;
+  }
+  if (circlePressed && tripleTap(circleTaps, 600)) {
+    attachmentLatched = true;
+    setMotor(attachment, 255);
+    logEvent("Attachment stays on, direction 1");
+  } else if (squarePressed && tripleTap(squareTaps, 600)) {
+    attachmentLatched = true;
+    setMotor(attachment, -255);
+    logEvent("Attachment stays on, direction 2");
+  } else {
+    setMotor(attachment, cross ? 255 : triangle ? -255 : 0);
+  }
+}
+
+void processDpad(uint8_t pressed) {
+  if ((pressed & DPAD_UP) && tripleTap(couplerUpTaps, 800)) moveCoupler(10);
+  if ((pressed & DPAD_DOWN) && tripleTap(couplerDownTaps, 800)) moveCoupler(115);
+
+  int change = (pressed & DPAD_RIGHT) ? 1 : (pressed & DPAD_LEFT) ? -1 : 0;
+  if (change != 0) {
+    steeringTrim = constrain(steeringTrim + change, -15, 15);
+    trimChangedTime = millis();
+    writeSteering();
+    logEvent("Steering trim %d", steeringTrim);
+  }
+}
+
+void nextLightMode() {
+  lightMode++;
+  if (lightMode > 3) {
+    lightMode = 0;
+    auxLight = !auxLight;
+  }
+  logEvent("Light mode %d, aux light %s", lightMode, auxLight ? "on" : "off");
+}
+
+void processGamepad(ControllerPtr ctl) {
+  processThrottle(ctl->axisY());
+  processSteering(ctl->axisRX());
+  processLift(arm, armLift, ctl->l1(), ctl->l2(), ctl->brake());
+  processLift(bucket, bucketLift, ctl->r1(), ctl->r2(), ctl->throttle());
+
+  Buttons now = { ctl->b(), ctl->x(), ctl->thumbL(), ctl->thumbR(), ctl->miscStart(), ctl->a() || ctl->y(), ctl->dpad() };
+
+  processAttachment(ctl->a(), ctl->y(), now.circle && !previous.circle, now.square && !previous.square);
+  processDpad(now.dpad & ~previous.dpad);
+
+  if (now.l3 && !previous.l3) {
+    holdSteering = !holdSteering;
+    logEvent("Steering mode: %s", holdSteering ? "hold position" : "follow the stick");
+  }
+  if (now.r3 && !previous.r3) nextLightMode();
+  if (now.options && !previous.options) {
+    slowMode = !slowMode;
+    rumble();
+    if (!slowMode) rumble(350);
+    logEvent("Slow mode %s", slowMode ? "on" : "off");
+  }
+
+  previous = now;
+}
+
+// ---------- Things that run continuously ----------
+
+void updateDrive() {
+  unsigned long now = millis();
+  unsigned long elapsed = now - lastDriveUpdate;
+  if (elapsed == 0) return;
+  lastDriveUpdate = now;
+
+  // Slowing down, or changing direction, uses the quicker braking rate
+  bool braking = abs(driveTarget) < fabsf(driveSpeed) || driveTarget * driveSpeed < 0;
+  float step = 255.0f * elapsed / (braking ? DRIVE_BRAKE_MS : DRIVE_ACCEL_MS);
+  if (driveSpeed < driveTarget) {
+    driveSpeed = min(driveSpeed + step, (float)driveTarget);
+  } else {
+    driveSpeed = max(driveSpeed - step, (float)driveTarget);
+  }
+  setMotor(driveA, (int)driveSpeed);
+  setMotor(driveB, (int)driveSpeed);
+}
+
+void updateLights() {
+  bool blink = (millis() / 300) % 2;
+  bool left = lightMode != 0;
+  bool right = lightMode != 0;
+  if (lightMode == 2 && steeringOffset <= -20) left = blink;
+  if (lightMode == 2 && steeringOffset >= 20) right = blink;
+  if (lightMode == 3) left = right = blink;
+  digitalWrite(LT1, left);
+  digitalWrite(LT2, right);
+  digitalWrite(LT3, auxLight);
+}
+
+void updateCoupler() {
+  if (couplerActive && millis() - couplerTime >= 2000) {
+    attachmentServo.detach();
+    couplerActive = false;
+  }
+}
+
+// Saves the trim once you have stopped pressing and the loader stands still
+void updateTrimStorage() {
+  if (steeringTrim != savedTrim && driveSpeed == 0 && millis() - trimChangedTime > 2000) {
+    settings.putInt("trim", steeringTrim);
+    savedTrim = steeringTrim;
+  }
+}
+
+BootPress readBootButton() {
+  bool pressed = digitalRead(bootButtonPin) == LOW;
+  if (!pressed) {
+    bool shortPress = bootPressStart != 0 && millis() - bootPressStart >= 50;
+    bootReleased = true;
+    bootPressStart = 0;
+    return shortPress ? BOOT_SHORT : BOOT_NONE;
+  }
+  if (!bootReleased) return BOOT_NONE;
+  if (bootPressStart == 0) bootPressStart = millis();
+  if (millis() - bootPressStart < 5000) return BOOT_NONE;
+  bootReleased = false;
+  bootPressStart = 0;
+  return BOOT_LONG;
+}
+
+void updateBootButton() {
+  BootPress press = readBootButton();
+  if (press == BOOT_SHORT) restartInWifiMode();
+  if (press == BOOT_LONG) {
+    stopAllMotors();
+    logEvent("Forgetting paired controllers");
+    BP32.forgetBluetoothKeys();
+    delay(1000);
+    // Holding BOOT during a restart could start the ESP32 in its USB upload mode
+    while (digitalRead(bootButtonPin) == LOW) delay(10);
+    ESP.restart();
+  }
+}
+
+bool isMoving() {
+  if (driveTarget != 0 || driveSpeed != 0 || attachmentLatched) return true;
+  return armLift.direction != 0 || bucketLift.direction != 0 || previous.attachment;
+}
+
+// Every 2 seconds while something moves, every 10 seconds when still, every minute without
+// a controller
+void updateStatusLog() {
+  unsigned long interval = !controller ? 60000 : isMoving() ? 2000 : 10000;
+  if (millis() - lastStatusTime < interval) return;
+  lastStatusTime = millis();
+  if (!controller) {
+    logEvent("No controller, memory %u", ESP.getFreeHeap());
+    return;
+  }
+  logEvent("drive %d/%d steer %d arm %d bucket %d gap %lu ms battery %d%% memory %u",
+           (int)driveSpeed, driveTarget, steeringOffset + steeringTrim, armLift.direction, bucketLift.direction,
+           longestGap, controller->battery() * 100 / 255, ESP.getFreeHeap());
+  longestGap = 0;
+}
+
+// ---------- WiFi mode ----------
+
+// Called by a timer, so the lights keep blinking while the WiFi code is busy
+void updateWifiLights() {
+  unsigned long now = millis();
+  bool left = true;
+  bool right = true;
+  switch (wifiState) {
+    case WIFI_CONNECTING: left = right = (now / 100) % 2; break;
+    case WIFI_SETUP_PAGE:
+      left = (now / 500) % 2;
+      right = !left;
+      break;
+    case WIFI_READY: left = right = (now / 1000) % 2; break;
+    case WIFI_UPLOADING: break;
+  }
+  digitalWrite(LT1, left);
+  digitalWrite(LT2, right);
+}
+
+void connectWifi() {
+  logEvent("Connecting to WiFi");
+  wifiState = WIFI_CONNECTING;
+  wifiConnectStart = millis();
+  WiFi.begin();  // uses the network saved by the setup page
+}
+
+void openSetupPage() {
+  logEvent("WiFi setup, join the network %s", SETUP_WIFI_NAME);
+  ArduinoOTA.end();
+  WiFi.disconnect();
+  wifiState = WIFI_SETUP_PAGE;
+  wifiModeStart = millis();
+  wifiManager.startConfigPortal(SETUP_WIFI_NAME);
+}
+
+void wifiReady() {
+  logEvent("WiFi connected, address %s, signal %d dBm. Ready for an upload", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  wifiState = WIFI_READY;
+  wifiModeStart = millis();
+  wifiWasConnected = true;
+  ArduinoOTA.begin();
+}
+
+void leaveWifiMode(const char *reason) {
+  logEvent("%s, back to driving", reason);
+  delay(100);
+  ESP.restart();
+}
+
+void setupUploads() {
+  ArduinoOTA.setHostname(LOADER_NAME);
+  ArduinoOTA.setPassword(UPDATE_PASSWORD);
+  ArduinoOTA.setTimeout(UPLOAD_TIMEOUT_MS);
+  ArduinoOTA.onStart([]() {
+    wifiState = WIFI_UPLOADING;
+    logEvent("Upload started");
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    logEvent("Upload failed, error %u. You can try again", error);
+    wifiState = WIFI_READY;
+    wifiModeStart = millis();
+  });
+}
+
+void setupPortal() {
+  wifiManager.setHostname(LOADER_NAME);
+  wifiManager.setTitle("Wheel Loader");
+  wifiManager.setConnectTimeout(WIFI_CONNECT_TIMEOUT_MS / 1000);
+  wifiManager.setConfigPortalBlocking(false);
+  std::vector<const char *> menu = { "wifi", "info", "exit" };
+  wifiManager.setMenu(menu);
+
+  // WiFiManager has its own upload page without a password. The setup network is open, so
+  // block that page; uploads only go through ArduinoOTA with UPDATE_PASSWORD.
+  wifiManager.setWebServerCallback([]() {
+    auto blocked = []() {
+      wifiManager.server->send(403, "text/plain", "Upload with the Arduino IDE instead");
+    };
+    wifiManager.server->on("/update", blocked);
+    wifiManager.server->on("/u", blocked);
+  });
+}
+
+void startWifiMode() {
+  logEvent("WiFi mode, controls off");
+  wifiLights.attach_ms(50, updateWifiLights);
+  BP32.enableNewBluetoothConnections(false);
+  WiFi.setHostname(LOADER_NAME);
+  WiFi.mode(WIFI_STA);
+  setupUploads();
+  setupPortal();
+  wifiModeStart = millis();
+  if (wifiManager.getWiFiIsSaved()) connectWifi();
+  else openSetupPage();
+}
+
+void loopWifiMode() {
+  BootPress press = readBootButton();
+  if (press == BOOT_SHORT) leaveWifiMode("BOOT pressed");
+  if (press == BOOT_LONG && wifiState != WIFI_SETUP_PAGE) openSetupPage();
+  if (millis() - wifiModeStart > WIFI_MODE_MINUTES * 60000) leaveWifiMode("WiFi mode timed out");
+
+  bool connected = WiFi.status() == WL_CONNECTED;
+  switch (wifiState) {
+    case WIFI_CONNECTING:
+      if (connected) {
+        wifiReady();
+      } else if (millis() - wifiConnectStart > WIFI_CONNECT_TIMEOUT_MS) {
+        // After a lost connection keep trying, the network itself is right
+        if (wifiWasConnected) connectWifi();
+        else openSetupPage();
+      }
+      break;
+    case WIFI_SETUP_PAGE:
+      wifiManager.process();
+      if (wifiManager.getConfigPortalActive()) break;
+      if (WiFi.status() == WL_CONNECTED) wifiReady();
+      else leaveWifiMode("Setup page closed");
+      break;
+    case WIFI_READY:
+      if (connected) {
+        ArduinoOTA.handle();  // stays in here during an upload, then restarts
+      } else {
+        ArduinoOTA.end();
+        connectWifi();
+      }
+      break;
+    case WIFI_UPLOADING: break;
+  }
+  delay(2);
+}
+
+// ---------- Setup and loop ----------
+
+void setup() {
+  setupMotorPins();  // first, so nothing moves while starting up
+  pinMode(LT1, OUTPUT);
+  pinMode(LT2, OUTPUT);
+  pinMode(LT3, OUTPUT);
+  pinMode(bootButtonPin, INPUT_PULLUP);
+  Serial.begin(115200);
+
+  settings.begin("loader", false);
+  wifiMode = settings.getBool("wifi", false);
+  if (wifiMode) {
+    settings.putBool("wifi", false);  // the next start is a normal one
+    startWifiMode();
+    return;
+  }
+
+  bleLogQueue = xQueueCreate(40, BLE_LOG_LINE);
+  logEvent("Wheel Loader V4, built %s %s, start reason: %s", __DATE__, __TIME__, resetReason());
+
+  steeringTrim = savedTrim = settings.getInt("trim", 0);
+  setupMotorPwm();
+
+  BP32.setup(&onConnectedController, &onDisconnectedController);
+  BP32.enableVirtualDevice(false);
+  BP32.enableNewBluetoothConnections(true);
+  startBleLog();
+
+  steeringServo.attach(steeringServoPin);
+  writeSteering();
+  moveCoupler(10);
+  lastDriveUpdate = millis();
+}
+
+void loop() {
+  if (wifiMode) {
+    loopWifiMode();
+    return;
+  }
+
+  BP32.update();
+  if (controller && controller->isConnected() && controller->hasData() && controller->isGamepad()) {
+    longestGap = max(longestGap, millis() - lastInputTime);
+    lastInputTime = millis();
+    signalLost = false;
+    processGamepad(controller);
+  }
+
+  if (!signalLost && (!controller || millis() - lastInputTime > SIGNAL_TIMEOUT_MS)) {
+    logEvent("Signal lost, motors stopped");
+    signalLost = true;
+    stopAllMotors();
+  }
+
+  updateDrive();
+  updateLights();
+  updateCoupler();
+  updateTrimStorage();
+  updateBootButton();
+  updateStatusLog();
+  delay(1);
+}
