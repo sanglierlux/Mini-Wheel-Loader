@@ -1,5 +1,5 @@
 /*
-  RC Wheel Loader V15
+  RC Wheel Loader V16
   Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
   For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
 
@@ -32,6 +32,7 @@
       Options (right of the touchpad)  Slow mode on (1 rumble) / off (2 rumbles)
       PS (between the sticks)          Controller on; hold 10 s: controller off.
                                        In WiFi mode: go back to driving
+      3 rumbles by itself              Battery of the controller low, charge it
       Share + Options, hold 3 s        Stop driving and switch WiFi on, for an upload
       Share (left of the touchpad)     Pairing: hold Share + PS until the light flashes quickly
 
@@ -123,7 +124,7 @@
 
 // ---------- Settings you may want to change ----------
 
-const char *SKETCH_NAME = "Wheel Loader V15";  // shown in the log
+const char *SKETCH_NAME = "Wheel Loader V16";  // shown in the log
 const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial number are added
 // Asked for when uploading over WiFi. Your own password goes in Secrets.h, which git ignores:
 //   const char *UPDATE_PASSWORD = "your password";
@@ -150,6 +151,10 @@ const unsigned long SIGNAL_TIMEOUT_MS = 250;
 // A PS4 controller sends about 150 messages per second. With far fewer, commands arrive late.
 const int MIN_MESSAGES_PER_SECOND = 50;
 const unsigned long LINK_CHECK_MS = 500;
+
+// The controller rumbles 3 times when its battery is this low, and again after some minutes
+const int LOW_BATTERY_PERCENT = 10;
+const unsigned long BATTERY_WARNING_MINUTES = 5;
 
 const unsigned long FREEZE_STOP_MS = 500;  // motors off when the program hangs for this long
 const int FREEZE_RESTART_SECONDS = 5;
@@ -314,6 +319,10 @@ unsigned long lastStatusTime = 0;
 unsigned long longestGap = 0;  // between controller messages, since the last status line
 unsigned long messageCount = 0;
 int controllerBattery = 0;  // percent, from the last message
+bool batteryWarned = false;
+unsigned long batteryWarningTime = 0;
+int rumblesLeft = 0;
+unsigned long lastRumbleTime = 0;
 
 // ---------- Log ----------
 
@@ -405,8 +414,21 @@ bool tripleTap(TapCounter &taps, unsigned long windowMs) {
   return true;
 }
 
-void rumble(uint16_t startDelayMs = 0) {
-  if (controller) controller->playDualRumble(startDelayMs, 150, 0x80, 0x80);
+void rumbleNow() {
+  if (controller) controller->playDualRumble(0, 150, 0x80, 0x80);
+}
+
+// One after the other. The controller library would join them into one long rumble.
+void rumble(int times) {
+  rumblesLeft = times;
+}
+
+void updateRumble() {
+  if (!controller) rumblesLeft = 0;
+  if (rumblesLeft == 0 || millis() - lastRumbleTime < 350) return;
+  lastRumbleTime = millis();
+  rumblesLeft--;
+  rumbleNow();
 }
 
 void moveCoupler(int position) {
@@ -443,7 +465,7 @@ void setupSteering() {
 
 void restartInWifiMode() {
   stopAllMotors();
-  rumble();
+  rumbleNow();
   logEvent("WiFi mode, controls off. This log stops here");
   attachmentServo.release();
   settings.putBool("wifi", true);
@@ -465,6 +487,7 @@ void onConnectedController(ControllerPtr ctl) {
   controller = ctl;
   BP32.enableNewBluetoothConnections(false);  // searching takes radio time
   previous = {};
+  batteryWarned = false;
   lastInputTime = millis();
 }
 
@@ -599,8 +622,7 @@ void processGamepad(ControllerPtr ctl) {
   if (now.options && !previous.options && !ctl->miscSelect()) optionsUsedForWifi = false;
   if (!now.options && previous.options && !optionsUsedForWifi) {
     slowMode = !slowMode;
-    rumble();
-    if (!slowMode) rumble(350);
+    rumble(slowMode ? 1 : 2);
     logEvent("Slow mode %s", slowMode ? "on" : "off");
   }
 
@@ -732,6 +754,16 @@ void updateBootButton() {
     }
     ESP.restart();
   }
+}
+
+void updateBatteryWarning() {
+  // 0 means that the controller has not told its battery yet
+  if (!controller || signalLost || controller->battery() == 0 || controllerBattery > LOW_BATTERY_PERCENT) return;
+  if (batteryWarned && millis() - batteryWarningTime < BATTERY_WARNING_MINUTES * 60000) return;
+  batteryWarned = true;
+  batteryWarningTime = millis();
+  rumble(3);
+  logEvent("Controller battery low (%d%%), charge it", controllerBattery);
 }
 
 bool isMoving() {
@@ -1040,6 +1072,8 @@ void loop() {
   updateCoupler();
   updateTrimStorage();
   updateBootButton();
+  updateBatteryWarning();
+  updateRumble();
   updateStatusLog();
   delay(1);
 }
