@@ -1,5 +1,5 @@
 /*
-  RC Wheel Loader V10
+  RC Wheel Loader V11
   Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
   For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
 
@@ -29,12 +29,15 @@
       R2 (right, lower trigger) Bucket the other way, the further you pull, the faster
     Middle
       Options (right of the touchpad)  Slow mode on (1 rumble) / off (2 rumbles)
-      PS (between the sticks)          Controller on; hold 10 s: controller off
-      Share (left of the touchpad)     Only for pairing: hold Share + PS until the light
-                                       flashes quickly
+      PS (between the sticks)          Controller on; hold 10 s: controller off.
+                                       In WiFi mode: go back to driving
+      Share + Options, hold 3 s        Stop driving and switch WiFi on, for an upload
+      Share (left of the touchpad)     Pairing: hold Share + PS until the light flashes quickly
 
   STEERING MODES (L3)
     Follow the stick   The wheels go back to the centre when you let go of the right stick.
+                       When the loader stands still they first go a little past the centre,
+                       because the tyres hold them back (STEERING_PAST_CENTER_...).
     Hold position      The wheels stay where you left them. The further you push the stick,
                        the faster they turn.
     In both modes the wheels turn smoothly (STEERING_SPEED, STEERING_SMOOTH_MS) and never go
@@ -64,8 +67,12 @@
     WiFi and the controller share one radio, and WiFi makes the controller lag. So WiFi is
     off while you drive, and the controls are off while WiFi is on. The loader joins the
     saved network. If it can't, it opens a network without a password:
-    join it with a phone and the setup page opens. It goes back to driving with a press of
-    BOOT, after an upload, or after WIFI_MODE_MINUTES.
+    join it with a phone and the setup page opens.
+    Start it:  hold Share + Options for 3 s (the controller rumbles and switches off), or
+               press BOOT.
+    Leave it:  press PS on the controller, or press BOOT. If the controller switches off when
+               the loader restarts, press PS once more. The loader also goes back to driving
+               after an upload, or after WIFI_MODE_MINUTES.
 
     ESP32's own LED               Lights LT1 and LT2       Meaning
     Even blinking                 Same as the LED          Connecting to WiFi
@@ -76,7 +83,7 @@
     The LED shares GPIO 2 with a drive motor, so while driving it follows that motor.
 
   WIRELESS UPLOAD
-    Press BOOT and wait for one short flash every 2 seconds. Choose the "wheel-loader-..." network port in the
+    Start WiFi mode and wait for one short flash every 2 seconds. Choose the "wheel-loader-..." network port in the
     Arduino IDE and enter UPDATE_PASSWORD.
 
   LIVE LOG OVER BLUETOOTH
@@ -113,7 +120,7 @@
 
 // ---------- Settings you may want to change ----------
 
-const char *SKETCH_NAME = "Wheel Loader V10";  // shown in the log
+const char *SKETCH_NAME = "Wheel Loader V11";  // shown in the log
 const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial number are added
 // Asked for when uploading over WiFi. Your own password goes in Secrets.h, which git ignores:
 //   const char *UPDATE_PASSWORD = "your password";
@@ -123,6 +130,7 @@ const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial nu
 const char *UPDATE_PASSWORD = "change-me";
 #endif
 const unsigned long WIFI_MODE_MINUTES = 30;           // then back to driving
+const unsigned long WIFI_BUTTONS_MS = 3000;  // how long to hold Share + Options for WiFi mode
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 30000;  // then the setup page opens
 const int UPLOAD_TIMEOUT_MS = 10000;                  // longest pause in an upload
 
@@ -158,6 +166,14 @@ const int STEERING_STOP_MARGIN = 2;
 const float STEERING_SPEED = 60;       // highest speed in degrees per second. Lower = softer
 const float STEERING_SMOOTH_MS = 120;  // how gently it slows down at the end. Higher = softer
 const float STEERING_MIN_SPEED = 25;   // not slower than this, so it doesn't creep and stick
+
+// When the loader stands still, the tyres hold the steering back just before the centre. So the
+// servo first goes this many degrees past the centre, waits a moment and then goes to 0.
+// Still not back at the centre: raise it. Ends up on the other side: lower it. 0 = off.
+const float STEERING_PAST_CENTER_FROM_RIGHT = 4;
+const float STEERING_PAST_CENTER_FROM_LEFT = 3;
+const float STEERING_PAST_CENTER_MIN_TURN = 5;  // not after smaller turns than this
+const unsigned long STEERING_PAST_CENTER_MS = 150;
 
 // ---------- Pins ----------
 
@@ -241,6 +257,8 @@ unsigned long trimChangedTime = 0;
 bool holdSteering = false;
 unsigned long lastSteeringStep = 0;
 unsigned long lastSteeringUpdate = 0;
+int steeringTurnedTo = 0;  // 1 right, -1 left, 0 when back at the centre
+unsigned long pastCenterSince = 0;
 
 struct Lift {
   int direction;  // 1, -1 or 0
@@ -268,6 +286,9 @@ TapCounter circleTaps = { 0, 0 };
 TapCounter squareTaps = { 0, 0 };
 TapCounter couplerUpTaps = { 0, 0 };
 TapCounter couplerDownTaps = { 0, 0 };
+
+unsigned long wifiButtonsSince = 0;  // since when Share + Options are held, 0 if they aren't
+bool optionsUsedForWifi = false;     // then Options doesn't change slow mode
 
 // Buttons as they were in the previous report, to detect new presses
 struct Buttons {
@@ -354,6 +375,7 @@ void stopAllMotors() {
   bucketLift.direction = 0;
   attachmentLatched = false;
   previous.attachment = false;
+  wifiButtonsSince = 0;
   for (const Motor *motor : motors) setMotor(*motor, 0);
 }
 
@@ -410,6 +432,7 @@ void setupSteering() {
 
 void restartInWifiMode() {
   stopAllMotors();
+  rumble();
   logEvent("WiFi mode, controls off. This log stops here");
   settings.putBool("wifi", true);
   delay(300);  // lets the Bluetooth log go out
@@ -533,6 +556,16 @@ void nextLightMode() {
   logEvent("Light mode %d, aux light %s", lightMode, auxLight ? "on" : "off");
 }
 
+void processWifiButtons(bool share, bool options) {
+  if (!share || !options) {
+    wifiButtonsSince = 0;
+    return;
+  }
+  optionsUsedForWifi = true;
+  if (wifiButtonsSince == 0) wifiButtonsSince = millis();
+  if (millis() - wifiButtonsSince >= WIFI_BUTTONS_MS) restartInWifiMode();
+}
+
 void processGamepad(ControllerPtr ctl) {
   processThrottle(ctl->axisY());
   processSteering(ctl->axisRX());
@@ -549,7 +582,10 @@ void processGamepad(ControllerPtr ctl) {
     logEvent("Steering mode: %s", holdSteering ? "hold position" : "follow the stick");
   }
   if (now.r3 && !previous.r3) nextLightMode();
-  if (now.options && !previous.options) {
+  processWifiButtons(ctl->miscSelect(), now.options);
+  // When Options is released, because it can also be the start of Share + Options
+  if (now.options && !previous.options && !ctl->miscSelect()) optionsUsedForWifi = false;
+  if (!now.options && previous.options && !optionsUsedForWifi) {
     slowMode = !slowMode;
     rumble();
     if (!slowMode) rumble(350);
@@ -579,18 +615,40 @@ void updateDrive() {
   setMotor(driveB, (int)driveSpeed);
 }
 
-// Moves the servo to the target: never faster than STEERING_SPEED, and slower near the end
+// The target, or for a moment a point past the centre when the wheels come back from a turn
+float steeringGoal(unsigned long now) {
+  if (steeringTarget != 0) {
+    if (fabsf(steeringPosition) >= STEERING_PAST_CENTER_MIN_TURN) steeringTurnedTo = steeringPosition > 0 ? 1 : -1;
+    pastCenterSince = 0;
+    return steeringTarget;
+  }
+  // Rolling wheels find the centre by themselves
+  if (holdSteering || driveSpeed != 0 || driveTarget != 0) steeringTurnedTo = 0;
+  if (steeringTurnedTo == 0) return 0;
+
+  float past = steeringTurnedTo > 0 ? -STEERING_PAST_CENTER_FROM_RIGHT : STEERING_PAST_CENTER_FROM_LEFT;
+  past = constrain(past, steeringLimitLeft(), steeringLimitRight());
+  if (steeringPosition != past) return past;
+  if (pastCenterSince == 0) pastCenterSince = now;
+  if (now - pastCenterSince < STEERING_PAST_CENTER_MS) return past;
+  steeringTurnedTo = 0;
+  return 0;
+}
+
+// Moves the servo to its goal: never faster than STEERING_SPEED, and slower near the end
 void updateSteering() {
   unsigned long now = millis();
   unsigned long elapsed = min(now - lastSteeringUpdate, 50UL);
   if (elapsed == 0) return;
   lastSteeringUpdate = now;
 
-  float distance = steeringTarget - steeringPosition;
+  float goal = steeringGoal(now);
+  float distance = goal - steeringPosition;
   if (distance == 0) return;
   float speed = min(max(fabsf(distance) * 1000 / STEERING_SMOOTH_MS, STEERING_MIN_SPEED), STEERING_SPEED);
-  float step = min(speed * elapsed / 1000, fabsf(distance));
-  steeringPosition += distance > 0 ? step : -step;
+  float step = speed * elapsed / 1000;
+  if (step >= fabsf(distance)) steeringPosition = goal;
+  else steeringPosition += distance > 0 ? step : -step;
   writeSteering();
 }
 
@@ -740,6 +798,14 @@ void leaveWifiMode(const char *reason) {
   ESP.restart();
 }
 
+// Only a controller that was paired before can connect here, by pressing PS
+void onControllerInWifiMode(ControllerPtr ctl) {
+  ctl->disconnect();
+  // Just after the start it can be the controller that has not switched off yet
+  if (millis() < 5000) return;
+  leaveWifiMode("PS pressed");
+}
+
 void setupUploads() {
   ArduinoOTA.setHostname(loaderName.c_str());
   ArduinoOTA.setPassword(UPDATE_PASSWORD);
@@ -777,6 +843,8 @@ void setupPortal() {
 void startWifiMode() {
   logEvent("%s, WiFi mode, controls off", SKETCH_NAME);
   wifiLights.attach_ms(20, updateWifiLights);
+  BP32.setup(&onControllerInWifiMode, [](ControllerPtr) {});
+  BP32.enableVirtualDevice(false);
   BP32.enableNewBluetoothConnections(false);
   WiFi.setHostname(loaderName.c_str());
   WiFi.mode(WIFI_STA);
@@ -788,6 +856,7 @@ void startWifiMode() {
 }
 
 void loopWifiMode() {
+  BP32.update();
   BootPress press = readBootButton();
   if (press == BOOT_SHORT) leaveWifiMode("BOOT pressed");
   if (press == BOOT_LONG && wifiState != WIFI_SETUP_PAGE) openSetupPage();
