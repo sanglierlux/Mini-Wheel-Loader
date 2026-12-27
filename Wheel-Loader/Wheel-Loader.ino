@@ -1,5 +1,5 @@
 /*
-  RC Wheel Loader V14
+  RC Wheel Loader V15
   Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
   For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
 
@@ -95,6 +95,8 @@
     "steer" is the steering angle with the trim, "stick" the right stick (near 0 when released).
     "gap" is the longest wait between two controller messages. Over SIGNAL_TIMEOUT_MS the
     motors stop. "msg/s" is how many messages arrive per second.
+    "battery" is the battery of the controller, in steps of 10%. The loader's own battery is not
+    measured.
 
   ARDUINO IDE SETTINGS
     Board:             esp32_bluepad32 > ESP32 Dev Module (version 4.1.0)
@@ -121,7 +123,7 @@
 
 // ---------- Settings you may want to change ----------
 
-const char *SKETCH_NAME = "Wheel Loader V14";  // shown in the log
+const char *SKETCH_NAME = "Wheel Loader V15";  // shown in the log
 const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial number are added
 // Asked for when uploading over WiFi. Your own password goes in Secrets.h, which git ignores:
 //   const char *UPDATE_PASSWORD = "your password";
@@ -311,6 +313,7 @@ bool bootReleased = false;  // a press only counts once the button has been up
 unsigned long lastStatusTime = 0;
 unsigned long longestGap = 0;  // between controller messages, since the last status line
 unsigned long messageCount = 0;
+int controllerBattery = 0;  // percent, from the last message
 
 // ---------- Log ----------
 
@@ -467,7 +470,7 @@ void onConnectedController(ControllerPtr ctl) {
 
 void onDisconnectedController(ControllerPtr ctl) {
   if (controller != ctl) return;
-  logEvent("Controller disconnected");
+  logEvent("Controller disconnected, last message %lu ms ago, battery %d%%", millis() - lastInputTime, controllerBattery);
   controller = nullptr;
   stopAllMotors();
   BP32.enableNewBluetoothConnections(true);
@@ -748,9 +751,9 @@ void updateStatusLog() {
     logEvent("No controller, memory %u", ESP.getFreeHeap());
     return;
   }
-  logEvent("drive %d/%d steer %d stick %d arm %d bucket %d gap %lu ms, %lu msg/s memory %u",
+  logEvent("drive %d/%d steer %d stick %d arm %d bucket %d gap %lu ms, %lu msg/s battery %d%% memory %u",
            (int)driveSpeed, driveTarget, steeringOffset + steeringTrim, steeringStick, armLift.direction, bucketLift.direction,
-           longestGap, perSecond, ESP.getFreeHeap());
+           longestGap, perSecond, controllerBattery, ESP.getFreeHeap());
   longestGap = 0;
 }
 
@@ -1016,6 +1019,7 @@ void loop() {
   if (controller && controller->isConnected() && controller->hasData() && controller->isGamepad()) {
     longestGap = max(longestGap, millis() - lastInputTime);
     lastInputTime = millis();
+    controllerBattery = min(controller->battery() * 2 / 5, 100);  // a PS4 controller sends 1 to 251
     messageCount++;
     linkMessages++;
     signalLost = false;
