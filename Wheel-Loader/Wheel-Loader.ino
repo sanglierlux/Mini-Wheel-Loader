@@ -1,5 +1,5 @@
 /*
-  RC Wheel Loader V11
+  RC Wheel Loader V12
   Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
   For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
 
@@ -11,7 +11,8 @@
       L3                        Press the LEFT STICK straight down until it clicks.
                                 Steering mode: follow the stick / hold position
       D-pad (4 arrows)          Left/right: steering trim, 1 degree per press (saved)
-                                Up/down, 3 quick presses: quick coupler pins
+                                Quick coupler, 3 quick presses: down = unlock, up = lock.
+                                Lock it again soon, the servo stays on while it is unlocked
     Front, right side
       Right stick left/right    Steer
       R3                        Press the RIGHT STICK straight down until it clicks.
@@ -120,7 +121,7 @@
 
 // ---------- Settings you may want to change ----------
 
-const char *SKETCH_NAME = "Wheel Loader V11";  // shown in the log
+const char *SKETCH_NAME = "Wheel Loader V12";  // shown in the log
 const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial number are added
 // Asked for when uploading over WiFi. Your own password goes in Secrets.h, which git ignores:
 //   const char *UPDATE_PASSWORD = "your password";
@@ -174,6 +175,12 @@ const float STEERING_PAST_CENTER_FROM_RIGHT = 4;
 const float STEERING_PAST_CENTER_FROM_LEFT = 3;
 const float STEERING_PAST_CENTER_MIN_TURN = 5;  // not after smaller turns than this
 const unsigned long STEERING_PAST_CENTER_MS = 150;
+
+// Quick coupler servo, in degrees
+const int COUPLER_LOCKED = 20;
+const int COUPLER_UNLOCKED = 105;
+const unsigned long COUPLER_LOCK_MS = 2000;  // time to lock, then the servo is switched off
+const unsigned long COUPLER_STOP_MS = 40;    // two servo periods, so the last pulse is complete
 
 // ---------- Pins ----------
 
@@ -269,7 +276,8 @@ Lift bucketLift = { 0, 0 };
 
 bool attachmentLatched = false;
 
-bool couplerActive = false;
+enum CouplerState { COUPLER_OFF, COUPLER_OPEN, COUPLER_LOCKING, COUPLER_STOPPING };
+CouplerState couplerState = COUPLER_OFF;
 unsigned long couplerTime = 0;
 
 int lightMode = 0;  // 0 off, 1 on, 2 turn signals, 3 hazards
@@ -399,11 +407,11 @@ void rumble(uint16_t startDelayMs = 0) {
 }
 
 void moveCoupler(int position) {
-  attachmentServo.attach(attachmentServoPin);
+  if (!attachmentServo.attached()) attachmentServo.attach(attachmentServoPin);
   attachmentServo.write(position);
-  logEvent("Quick coupler to %d", position);
+  couplerState = position == COUPLER_LOCKED ? COUPLER_LOCKING : COUPLER_OPEN;
   couplerTime = millis();
-  couplerActive = true;
+  logEvent("Quick coupler %s", position == COUPLER_LOCKED ? "lock" : "unlock");
 }
 
 // How far the wheels can turn from the trimmed centre without touching an end stop
@@ -434,6 +442,7 @@ void restartInWifiMode() {
   stopAllMotors();
   rumble();
   logEvent("WiFi mode, controls off. This log stops here");
+  attachmentServo.release();
   settings.putBool("wifi", true);
   delay(300);  // lets the Bluetooth log go out
   if (controller) controller->disconnect();
@@ -535,8 +544,8 @@ void processAttachment(bool cross, bool triangle, bool circlePressed, bool squar
 }
 
 void processDpad(uint8_t pressed) {
-  if ((pressed & DPAD_UP) && tripleTap(couplerUpTaps, 800)) moveCoupler(10);
-  if ((pressed & DPAD_DOWN) && tripleTap(couplerDownTaps, 800)) moveCoupler(115);
+  if ((pressed & DPAD_UP) && tripleTap(couplerUpTaps, 800)) moveCoupler(COUPLER_LOCKED);
+  if ((pressed & DPAD_DOWN) && tripleTap(couplerDownTaps, 800)) moveCoupler(COUPLER_UNLOCKED);
 
   int change = (pressed & DPAD_RIGHT) ? 1 : (pressed & DPAD_LEFT) ? -1 : 0;
   if (change != 0) {
@@ -667,10 +676,17 @@ void updateLights() {
   digitalWrite(LT3, auxLight);
 }
 
+// Unlocked, the servo stays on, because without a signal it can move back. After locking, the
+// signal ends first and the servo is disconnected later. A pulse cut in half is a wrong position.
 void updateCoupler() {
-  if (couplerActive && millis() - couplerTime >= 2000) {
+  unsigned long elapsed = millis() - couplerTime;
+  if (couplerState == COUPLER_LOCKING && elapsed >= COUPLER_LOCK_MS) {
+    attachmentServo.release();
+    couplerState = COUPLER_STOPPING;
+    couplerTime = millis();
+  } else if (couplerState == COUPLER_STOPPING && elapsed >= COUPLER_STOP_MS) {
     attachmentServo.detach();
-    couplerActive = false;
+    couplerState = COUPLER_OFF;
   }
 }
 
@@ -977,7 +993,7 @@ void setup() {
   startBleLog(loaderName);
 
   setupSteering();
-  moveCoupler(10);
+  moveCoupler(COUPLER_LOCKED);
   lastDriveUpdate = millis();
 }
 
