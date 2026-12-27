@@ -1,5 +1,5 @@
 /*
-  RC Wheel Loader V13
+  RC Wheel Loader V14
   Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
   For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
 
@@ -121,7 +121,7 @@
 
 // ---------- Settings you may want to change ----------
 
-const char *SKETCH_NAME = "Wheel Loader V13";  // shown in the log
+const char *SKETCH_NAME = "Wheel Loader V14";  // shown in the log
 const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial number are added
 // Asked for when uploading over WiFi. Your own password goes in Secrets.h, which git ignores:
 //   const char *UPDATE_PASSWORD = "your password";
@@ -177,8 +177,8 @@ const float STEERING_PAST_CENTER_MIN_TURN = 5;  // not after smaller turns than 
 const unsigned long STEERING_PAST_CENTER_MS = 150;
 
 // Quick coupler servo, in degrees
-const int COUPLER_LOCKED = 20;
-const int COUPLER_UNLOCKED = 95;
+const int COUPLER_LOCKED = 40;
+const int COUPLER_UNLOCKED = 85;
 const unsigned long COUPLER_LOCK_MS = 2000;  // time to lock, then the servo is switched off
 const unsigned long COUPLER_STOP_MS = 40;    // two servo periods, so the last pulse is complete
 
