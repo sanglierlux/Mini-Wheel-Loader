@@ -8,7 +8,7 @@ The original files are still here and unchanged:
 |---|---|
 | `Mini-Loader.ino` | Original ProfBoots sketch |
 | `use_if_PCB_ordered_before_3_6_2026.ino` | Original ProfBoots sketch for older boards |
-| `Wheel-Loader/` | Improved sketch, currently V9 |
+| `Wheel-Loader/` | Improved sketch, currently V16 |
 
 > **Board version:** the improved sketch is for the PCB ordered after March 6, 2026, which uses pin 19 for the bucket. On an older board, change the `19` in the `bucket` line to `5`.
 
@@ -19,7 +19,12 @@ The original files are still here and unchanged:
 - The arm and bucket start softly. With L2 and R2, the further you pull, the faster they move.
 - The steering turns smoothly and stops just before its mechanical end stops, so the servo doesn't push against them and overload the 5 V supply.
 - Steering trim is saved, and the controller stays paired after a restart.
+- When the loader stands still, the wheels go slightly past the centre and back, so tyre friction doesn't keep them off centre.
 - Turn signals start at 10 degrees of steering, in both steering modes.
+
+**Quick coupler**
+- The servo stays on while the coupler is unlocked. With the original code it could lock again after 2 seconds.
+- The servo turns less: it locks at 40 degrees and unlocks at 85 degrees.
 
 **Safety: the motors stop by themselves**
 - when the controller is switched off or silent for 250 ms
@@ -27,7 +32,8 @@ The original files are still here and unchanged:
 - when the program freezes. The ESP32 then also restarts after a few seconds.
 
 **Updates and troubleshooting**
-- Upload new code over WiFi, with a setup page to choose your network.
+- Upload new code over WiFi, with a setup page to choose your network. Start and leave WiFi mode with the controller.
+- The controller rumbles 3 times when its battery is at 10%, and the log shows its battery.
 - Live log over Bluetooth while you drive.
 - Each board has its own name, such as `wheel-loader-1a2b`, for WiFi and Bluetooth.
 
@@ -42,6 +48,13 @@ Every version is one commit. Click a version to see its files.
 | [V6](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/249f0e6/Wheel-Loader) | Clearer LED patterns |
 | [V8](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/7acd4cc/Wheel-Loader) | Weak-connection and freeze protection, earlier turn signals, button guide in the code |
 | [V9](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/ee52956/Wheel-Loader) | Steering end stops, softer and finer steering |
+| [V10](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/f68fa81/Wheel-Loader) | More exact return to the steering centre, password in a separate file |
+| [V11](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/14c945d/Wheel-Loader) | Steering goes slightly past the centre and back, WiFi mode from the controller |
+| [V12](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/20f6478/Wheel-Loader) | Quick coupler stays unlocked, servo turns less |
+| [V13](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/75e9d85/Wheel-Loader) | Quick coupler unlocks at 95 degrees |
+| [V14](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/cc784c2/Wheel-Loader) | Quick coupler locks at 40 degrees and unlocks at 85 |
+| [V15](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/4e41d11/Wheel-Loader) | Controller battery in the log |
+| [V16](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/c1967f2/Wheel-Loader) | Rumble when the controller battery is low |
 
 The missing numbers were test versions. One of them kept WiFi on while driving. WiFi and the controller share one radio, and that made the controls lag, so WiFi is now off while you drive.
 
@@ -56,10 +69,12 @@ The missing numbers were test versions. One of them kept WiFi on while driving. 
 | Cross / Triangle | Attachment motor while held |
 | Circle / Square, 3 quick presses | Attachment motor stays on. Press either once to stop. |
 | D-pad left/right | Steering trim, saved |
-| D-pad up/down, 3 quick presses | Quick coupler pins |
+| D-pad down / up, 3 quick presses | Unlock / lock the quick coupler. Lock it again soon, because the servo stays on while it is unlocked. |
 | L3 (press the left stick) | Steering mode: follow the stick, or hold position |
 | R3 (press the right stick) | Lights: on, turn signals, hazards, off |
 | Options | Slow mode on or off |
+| Share + Options, hold 3 seconds | Stop driving and switch WiFi mode on |
+| PS, in WiFi mode | Go back to driving |
 
 To pair a controller, hold Share and PS until its light flashes quickly.
 
@@ -67,9 +82,12 @@ To pair a controller, hold Share and PS until its light flashes quickly.
 
 1. In the Arduino IDE, install the board package **esp32_bluepad32**, version **4.1.0**. The [Bluepad32 documentation](https://bluepad32.readthedocs.io/) explains how.
 2. Install the libraries **ESP32Servo** by Kevin Harrington (tested with 6.0.0) and **WiFiManager** by tzapu (tested with 2.0.17).
-3. Open `Wheel-Loader/Wheel-Loader.ino`. Keep the three files of that folder together.
+3. Open `Wheel-Loader/Wheel-Loader.ino`. Keep the files of that folder together.
 4. Select **esp32_bluepad32 > ESP32 Dev Module** and the partition scheme **Minimal SPIFFS (1.9MB APP with OTA)**.
-5. **Change `UPDATE_PASSWORD`** from `change-me` to your own password.
+5. **Set your own upload password.** Create a file `Secrets.h` next to the sketch with this line. Git ignores that file.
+   ```cpp
+   const char *UPDATE_PASSWORD = "your password";
+   ```
 6. Set the steering stops for your loader, as described below.
 7. Upload the first time over USB, with the wheels off the ground.
 
@@ -79,14 +97,18 @@ To pair a controller, hold Share and PS until its light flashes quickly.
 
 Start with small values, such as -15 and 15. Raise them a few degrees at a time until the steering almost reaches its mechanical stop on each side. If the servo hums at full lock, go back a little.
 
-For softer steering, lower `STEERING_SPEED`.
+For softer steering, lower `STEERING_SPEED`. If the wheels stop before the centre or end up on the other side, change `STEERING_PAST_CENTER_FROM_RIGHT` and `STEERING_PAST_CENTER_FROM_LEFT`.
+
+### Check your quick coupler
+
+`COUPLER_LOCKED` and `COUPLER_UNLOCKED` were also set on one loader. The original code uses 10 and 115 degrees. Before you lift an attachment, check that the pins go all the way in when locked and release it when unlocked.
 
 ## Upload over WiFi
 
-1. Press **BOOT** on the ESP32. The controls switch off and WiFi switches on.
+1. Hold **Share + Options** for 3 seconds, or press **BOOT** on the ESP32. The controls switch off and WiFi switches on.
 2. The first time, join the open network `wheel-loader-xxxx` with a phone and choose your WiFi on the setup page.
 3. When the LED gives one short flash every 2 seconds, choose the `wheel-loader-xxxx` network port in the Arduino IDE and upload.
-4. The loader restarts and is ready to drive. Press BOOT again to leave WiFi mode without an upload.
+4. The loader restarts and is ready to drive. To leave WiFi mode without an upload, press PS on the controller or BOOT. If the controller switches off, press PS once more.
 
 ## Live log over Bluetooth
 
