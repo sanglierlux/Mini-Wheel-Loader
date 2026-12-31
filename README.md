@@ -8,7 +8,7 @@ The original files are still here and unchanged:
 |---|---|
 | `Mini-Loader.ino` | Original ProfBoots sketch |
 | `use_if_PCB_ordered_before_3_6_2026.ino` | Original ProfBoots sketch for older boards |
-| `Wheel-Loader/` | Improved sketch, currently V16 |
+| `Wheel-Loader/` | Improved sketch, currently V17 |
 
 > **Board version:** the improved sketch is for the PCB ordered after March 6, 2026, which uses pin 19 for the bucket. On an older board, change the `19` in the `bucket` line to `5`.
 
@@ -25,6 +25,9 @@ The original files are still here and unchanged:
 **Quick coupler**
 - The servo stays on while the coupler is unlocked. With the original code it could lock again after 2 seconds.
 - The servo turns less: it locks at 40 degrees and unlocks at 85 degrees.
+
+**Reverse beeper**
+- An optional beeper on the free RPR terminal sounds while the loader drives backward, and its volume can be set.
 
 **Safety: the motors stop by themselves**
 - when the controller is switched off or silent for 250 ms
@@ -55,6 +58,7 @@ Every version is one commit. Click a version to see its files.
 | [V14](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/cc784c2/Wheel-Loader) | Quick coupler locks at 40 degrees and unlocks at 85 |
 | [V15](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/4e41d11/Wheel-Loader) | Controller battery in the log |
 | [V16](https://github.com/sanglierlux/Mini-Wheel-Loader/tree/c1967f2/Wheel-Loader) | Rumble when the controller battery is low |
+| [V17](Wheel-Loader) | Reverse beeper on the RPR terminal |
 
 The missing numbers were test versions. One of them kept WiFi on while driving. WiFi and the controller share one radio, and that made the controls lag, so WiFi is now off while you drive.
 
@@ -102,6 +106,14 @@ For softer steering, lower `STEERING_SPEED`. If the wheels stop before the centr
 ### Check your quick coupler
 
 `COUPLER_LOCKED` and `COUPLER_UNLOCKED` were also set on one loader. The original code uses 10 and 115 degrees. Before you lift an attachment, check that the pins go all the way in when locked and release it when unlocked.
+
+### Connect a reverse beeper (optional)
+
+Use an **active 3-24 V beeper** with two wires, the kind that sounds by itself when it gets power. Connect it to the **RPR** terminal, with plus on the side next to **BLD-T**. This terminal gives the battery voltage, so never connect a 3.3 V or 5 V module there.
+
+Before you connect it, check the polarity with a multimeter: with the wheels off the ground, drive backward and measure the DC voltage on RPR. It must be positive during each beep. If it is negative, swap the two wires or set `BEEPER_REVERSED` to `true`.
+
+`BEEPER_VOLUME` sets the volume in percent, and 0 switches the beeper off.
 
 ## Upload over WiFi
 

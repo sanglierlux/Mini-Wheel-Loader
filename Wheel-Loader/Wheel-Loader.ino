@@ -1,5 +1,5 @@
 /*
-  RC Wheel Loader V16
+  RC Wheel Loader V17
   Based on the ProfBoots Mini-Loader sketch (github.com/ProfBoots/Mini-Wheel-Loader).
   For the PCB ordered after March 6, 2026 (bucket/arm driver on pin 19).
 
@@ -53,6 +53,12 @@
     - when fewer than MIN_MESSAGES_PER_SECOND arrive, because old commands could come late.
       Let go of the sticks and buttons once before it drives again.
     - when the program freezes. The ESP32 then also restarts after a few seconds.
+
+  REVERSE BEEPER
+    An active 3-24 V beeper (it sounds by itself when it gets power) on the RPR terminal. It
+    beeps while the loader drives backward and is silent when the motors stop, also in a safety
+    stop and in WiFi mode. BEEPER_VOLUME sets the volume. Plus goes to the GPIO 32 side, the one
+    next to BLD-T. No sound: swap the two wires or change BEEPER_REVERSED.
 
   BOOT BUTTON ON THE ESP32
     While driving:   short press   Stop driving and switch WiFi on
@@ -124,7 +130,7 @@
 
 // ---------- Settings you may want to change ----------
 
-const char *SKETCH_NAME = "Wheel Loader V16";  // shown in the log
+const char *SKETCH_NAME = "Wheel Loader V17";  // shown in the log
 const char *LOADER_NAME = "wheel-loader";  // the last 4 digits of the serial number are added
 // Asked for when uploading over WiFi. Your own password goes in Secrets.h, which git ignores:
 //   const char *UPDATE_PASSWORD = "your password";
@@ -189,6 +195,12 @@ const int COUPLER_UNLOCKED = 85;
 const unsigned long COUPLER_LOCK_MS = 2000;  // time to lock, then the servo is switched off
 const unsigned long COUPLER_STOP_MS = 40;    // two servo periods, so the last pulse is complete
 
+// Reverse beeper on the RPR terminal, an active 3-24 V beeper
+const unsigned long BEEPER_ON_MS = 500;   // length of a beep
+const unsigned long BEEPER_OFF_MS = 500;  // and of the silence after it
+const int BEEPER_VOLUME = 75;             // percent, 100 = steady power, 0 = no beeper
+const bool BEEPER_REVERSED = false;       // false = the GPIO 32 side is +
+
 // ---------- Pins ----------
 
 #define LT1 15
@@ -196,12 +208,12 @@ const unsigned long COUPLER_STOP_MS = 40;    // two servo periods, so the last p
 #define LT3 14
 #define steeringServoPin 23
 #define attachmentServoPin 22
-#define spareMotor0 32  // RPR terminal, not used yet
-#define spareMotor1 33
+#define beeperPin0 32  // RPR terminal
+#define beeperPin1 33
 #define bootButtonPin 0
 
-// Each motor uses two PWM channels. ESP32Servo takes channels 0 and 1, and 8 and 9 share
-// its timer number, so those four are left alone.
+// Each motor uses two PWM channels. ESP32Servo takes channels 0 and 1, so those are
+// left alone. The beeper has channel 8, and 9 stays free because it shares the beeper's timer.
 struct Motor {
   uint8_t pin0, pin1;
   uint8_t channel0, channel1;
@@ -216,6 +228,10 @@ const Motor *const motors[] = { &driveA, &driveB, &arm, &bucket, &attachment };
 
 const int PWM_FREQUENCY = 1000;
 const int PWM_BITS = 8;
+
+const uint8_t beeperPin = BEEPER_REVERSED ? beeperPin1 : beeperPin0;  // the other pin stays low
+const int BEEPER_CHANNEL = 8;
+const int BEEPER_FREQUENCY = 20000;  // too high to hear
 
 // ESP32Servo moves a servo in steps of almost 2 degrees. The steering has its own PWM channel
 // with 16 bits instead, for steps too small to see. Same pulse lengths as ESP32Servo.
@@ -373,10 +389,10 @@ void setupMotorPins() {
     digitalWrite(motor->pin0, LOW);
     digitalWrite(motor->pin1, LOW);
   }
-  pinMode(spareMotor0, OUTPUT);
-  pinMode(spareMotor1, OUTPUT);
-  digitalWrite(spareMotor0, LOW);
-  digitalWrite(spareMotor1, LOW);
+  pinMode(beeperPin0, OUTPUT);
+  pinMode(beeperPin1, OUTPUT);
+  digitalWrite(beeperPin0, LOW);
+  digitalWrite(beeperPin1, LOW);
 }
 
 void setupMotorPwm() {
@@ -386,6 +402,26 @@ void setupMotorPwm() {
     ledcAttachPin(motor->pin0, motor->channel0);
     ledcAttachPin(motor->pin1, motor->channel1);
   }
+  ledcSetup(BEEPER_CHANNEL, BEEPER_FREQUENCY, PWM_BITS);
+  ledcAttachPin(beeperPin, BEEPER_CHANNEL);
+  ledcWrite(BEEPER_CHANNEL, 0);
+}
+
+// ---------- Reverse beeper ----------
+
+bool backingUp = false;
+unsigned long backingUpSince = 0;
+
+void setBeeper(bool on) {
+  ledcWrite(BEEPER_CHANNEL, on ? constrain(BEEPER_VOLUME, 0, 100) * 255 / 100 : 0);
+}
+
+// Never waits. A positive drive speed is backward.
+void updateBeeper() {
+  bool backward = driveSpeed > 0;
+  if (backward && !backingUp) backingUpSince = millis();
+  backingUp = backward;
+  setBeeper(backingUp && (millis() - backingUpSince) % (BEEPER_ON_MS + BEEPER_OFF_MS) < BEEPER_ON_MS);
 }
 
 void stopAllMotors() {
@@ -397,6 +433,7 @@ void stopAllMotors() {
   previous.attachment = false;
   wifiButtonsSince = 0;
   for (const Motor *motor : motors) setMotor(*motor, 0);
+  setBeeper(false);
 }
 
 // ---------- Small helpers ----------
@@ -983,6 +1020,7 @@ void stopIfFrozen() {
   if (millis() - last < FREEZE_STOP_MS) return;
   wasFrozen = true;
   for (const Motor *motor : motors) setMotor(*motor, 0);
+  setBeeper(false);
 }
 
 // Called from loop(), because the restart watches the task that calls it
@@ -1067,6 +1105,7 @@ void loop() {
 
   updateLinkCheck();
   updateDrive();
+  updateBeeper();
   updateSteering();
   updateLights();
   updateCoupler();
